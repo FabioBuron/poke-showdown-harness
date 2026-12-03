@@ -1,0 +1,20 @@
+[project]
+name = "poke-showdown-harness"
+version = "0.1.0"
+description = "Pokémon Showdown harness for poke-env agents and environments"
+readme = "README.md"
+authors = [
+    { name = "Fabio Burón Sancho", email = "fabioconefe@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "poke-env>=0.17.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.9,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "poke_harness"
+module-root = "src"
