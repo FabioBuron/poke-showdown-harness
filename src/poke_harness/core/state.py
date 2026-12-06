@@ -54,28 +54,34 @@ def compute_bench_multipliers(
 
     Args:
         bench_pokemon: Pokémon en la banca del jugador.
-            Atributos/métodos relevantes de `poke-env`:
-            - `bench_pokemon.moves.values()`: movimientos conocidos del Pokémon, cada uno con
-              `.base_power`, `.category` (`MoveCategory`) y `.type` (`PokemonType`).
-            - `bench_pokemon.types`: lista de `PokemonType` del Pokémon.
-            - `bench_pokemon.damage_multiplier(type_or_move)`: multiplicador de daño recibido
-              al recibir un movimiento o tipo concreto según la tabla de tipos de su generación.
         opponent_active: Pokémon activo actual del oponente.
-            Atributos/métodos relevantes de `poke-env`:
-            - `opponent_active.types`: lista de `PokemonType` del rival.
-            - `opponent_active.damage_multiplier(type_or_move)`: multiplicador de daño que
-              recibiría el rival frente a un movimiento o tipo de `bench_pokemon`.
-            - `opponent_active.moves.values()`: movimientos observados del rival.
 
     Returns:
         Tupla `(offensive_multiplier, defensive_multiplier)` donde:
-        - `offensive_multiplier`: mejor multiplicador ofensivo potencial de `bench_pokemon`
-          contra `opponent_active` (por ejemplo, considerando sus movimientos de daño o sus tipos).
-        - `defensive_multiplier`: peor multiplicador defensivo de `bench_pokemon` al recibir
-          ataques del `opponent_active` (por ejemplo, según los tipos o movimientos del rival).
+        - `offensive_multiplier`: máximo multiplicador de daño de los movimientos de daño directo
+          (`move.base_power > 0`) de `bench_pokemon` contra `opponent_active`, o `0.0` si no tiene
+          movimientos de daño directo.
+        - `defensive_multiplier`: máximo multiplicador de daño que recibiría `bench_pokemon`
+          frente a los tipos válidos de `opponent_active` (peor caso de STAB al entrar), o `1.0`
+          si `opponent_active` no tiene tipos válidos.
     """
-    # TODO: Implementar cálculo de multiplicadores ofensivo y defensivo
-    raise NotImplementedError
+    offensive_multiplier = max(
+        (
+            float(opponent_active.damage_multiplier(move))
+            for move in bench_pokemon.moves.values()
+            if move.base_power > 0
+        ),
+        default=0.0,
+    )
+    defensive_multiplier = max(
+        (
+            float(bench_pokemon.damage_multiplier(poke_type))
+            for poke_type in opponent_active.types
+            if poke_type is not None
+        ),
+        default=1.0,
+    )
+    return offensive_multiplier, defensive_multiplier
 
 
 def _normalize_types(pokemon: Pokemon) -> list[str]:
