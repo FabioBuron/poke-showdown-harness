@@ -16,6 +16,7 @@ class MoveInfo(BaseModel):
     base_power: int
     accuracy: float
     type_multiplier: float
+    is_stab: bool
 
 
 class ActivePokemonState(BaseModel):
@@ -24,6 +25,7 @@ class ActivePokemonState(BaseModel):
     types: list[str]
     status: str | None
     boosts: dict[str, int]
+    base_speed: int
 
 
 class BenchPokemonState(BaseModel):
@@ -34,6 +36,7 @@ class BenchPokemonState(BaseModel):
     fainted: bool
     offensive_multiplier: float
     defensive_multiplier: float
+    can_switch: bool
 
 
 class BattleState(BaseModel):
@@ -99,10 +102,15 @@ def _extract_active_pokemon(pokemon: Pokemon) -> ActivePokemonState:
         types=_normalize_types(pokemon),
         status=_normalize_status(pokemon),
         boosts=dict(pokemon.boosts),
+        base_speed=int((pokemon.base_stats or {}).get("spe", 0)),
     )
 
 
-def _extract_move_info(move: Move, opponent_active: Pokemon) -> MoveInfo:
+def _extract_move_info(
+    move: Move,
+    my_active: Pokemon,
+    opponent_active: Pokemon,
+) -> MoveInfo:
     move_type = move.type.name.lower() if move.type is not None else "normal"
     category_name = (
         move.category.name.lower()
@@ -114,6 +122,11 @@ def _extract_move_info(move: Move, opponent_active: Pokemon) -> MoveInfo:
         if move.type is not None
         else 1.0
     )
+    is_stab = bool(
+        move.base_power > 0
+        and move.type is not None
+        and move.type in [t for t in my_active.types if t is not None]
+    )
     return MoveInfo(
         id=move.id,
         type=move_type,
@@ -121,6 +134,7 @@ def _extract_move_info(move: Move, opponent_active: Pokemon) -> MoveInfo:
         base_power=int(move.base_power),
         accuracy=float(move.accuracy),
         type_multiplier=type_multiplier,
+        is_stab=is_stab,
     )
 
 
@@ -135,7 +149,7 @@ def extract_battle_state(battle: AbstractBattle) -> BattleState:
         raise ValueError("battle.opponent_active_pokemon cannot be None when extracting BattleState.")
 
     my_moves = [
-        _extract_move_info(move, opponent_active)
+        _extract_move_info(move, my_active, opponent_active)
         for move in battle.available_moves
     ]
 
@@ -156,6 +170,7 @@ def extract_battle_state(battle: AbstractBattle) -> BattleState:
                 fainted=bool(bench_pokemon.fainted),
                 offensive_multiplier=float(offensive_mult),
                 defensive_multiplier=float(defensive_mult),
+                can_switch=bench_pokemon in battle.available_switches,
             )
         )
 
