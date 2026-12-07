@@ -37,7 +37,10 @@ async def run_smoke(model_name: str, port: str) -> dict[str, object]:
             server_configuration=server_config,
         )
 
-        await llm_player.battle_against(random_player, n_battles=3)
+        try:
+            await llm_player.battle_against(random_player, n_battles=3)
+        finally:
+            llm_player.close()
         return store.get_agent_summary(agent_name)
 
 

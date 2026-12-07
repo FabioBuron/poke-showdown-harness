@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import unittest
 from types import SimpleNamespace
 from typing import Any
@@ -117,6 +118,7 @@ class TestLLMHarnessPlayer(unittest.TestCase):
             retries=1,
             start_listening=False,
         )
+        self.addCleanup(player.close)
         battle = _make_battle(turn=1)
         order = player.choose_move(battle)
 
@@ -156,6 +158,7 @@ class TestLLMHarnessPlayer(unittest.TestCase):
             retries=2,
             start_listening=False,
         )
+        self.addCleanup(player.close)
         battle = _make_battle(turn=2)
         legal_ids = get_legal_action_ids(battle)
         order = player.choose_move(battle)
@@ -184,6 +187,7 @@ class TestLLMHarnessPlayer(unittest.TestCase):
             retries=2,
             start_listening=False,
         )
+        self.addCleanup(player.close)
         battle = _make_battle(turn=3)
         legal_ids = get_legal_action_ids(battle)
         order = player.choose_move(battle)
@@ -207,6 +211,7 @@ class TestLLMHarnessPlayer(unittest.TestCase):
             retries=1,
             start_listening=False,
         )
+        self.addCleanup(player.close)
         battle = _make_battle(turn=4)
         legal_ids = get_legal_action_ids(battle)
         order = player.choose_move(battle)
@@ -232,6 +237,23 @@ class TestLLMHarnessPlayer(unittest.TestCase):
             retries=1,
             start_listening=False,
         )
+        self.addCleanup(player.close)
+
+        worker_snapshots: list[tuple[int, int, int]] = []
+        orig_run_in_worker = player._run_in_worker
+
+        def spy_run_in_worker(prompt: str, deps: Any) -> Any:
+            result = orig_run_in_worker(prompt, deps)
+            worker_snapshots.append(
+                (
+                    threading.get_ident(),
+                    id(player._worker_loop),
+                    id(player._executor),
+                )
+            )
+            return result
+
+        player._run_in_worker = spy_run_in_worker  # type: ignore[method-assign]
 
         async def _run_turns() -> list[BattleOrder]:
             orders = []
@@ -240,7 +262,17 @@ class TestLLMHarnessPlayer(unittest.TestCase):
                 orders.append(player.choose_move(battle))
             return orders
 
-        orders = asyncio.run(_run_turns())
+        try:
+            orders = asyncio.run(_run_turns())
+        finally:
+            player.close()
+            player.close()  # idempotent
+
+        self.assertIsNone(player._executor)
+        self.assertIsNone(player._worker_loop)
+        self.assertEqual(len(worker_snapshots), 3)
+        self.assertEqual(len(set(worker_snapshots)), 1)
+
         self.assertEqual(len(orders), 3)
         for order in orders:
             self.assertIsInstance(order, BattleOrder)

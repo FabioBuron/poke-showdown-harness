@@ -57,6 +57,8 @@ class LLMHarnessPlayer(HarnessPlayer):
     ) -> None:
         self.model_name = model_name
         self.retries = retries
+        self._executor: ThreadPoolExecutor | None = None
+        self._worker_loop: asyncio.AbstractEventLoop | None = None
         super().__init__(agent_name=agent_name, metrics_store=metrics_store, **kwargs)
 
         self.agent: Agent[TurnDeps, TurnDecision] = Agent(
@@ -79,6 +81,13 @@ class LLMHarnessPlayer(HarnessPlayer):
                 )
             return output
 
+    def _run_in_worker(self, prompt: str, deps: TurnDeps) -> Any:
+        """Bind a persistent event loop on the worker thread and run the agent."""
+        if self._worker_loop is None or self._worker_loop.is_closed():
+            self._worker_loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self._worker_loop)
+        return self.agent.run_sync(prompt, deps=deps)
+
     def _run_agent_sync(self, prompt: str, deps: TurnDeps) -> Any:
         """Run the PydanticAI agent synchronously, safe inside an active asyncio loop."""
         try:
@@ -88,10 +97,33 @@ class LLMHarnessPlayer(HarnessPlayer):
             loop_running = False
 
         if not loop_running:
-            return self.agent.run_sync(prompt, deps=deps)
+            return self._run_in_worker(prompt, deps)
 
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            return executor.submit(self.agent.run_sync, prompt, deps=deps).result()
+        if self._executor is None:
+            self._executor = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="llm-agent",
+            )
+        return self._executor.submit(self._run_in_worker, prompt, deps).result()
+
+    def _close_worker_loop(self) -> None:
+        if self._worker_loop is not None:
+            if not self._worker_loop.is_closed():
+                self._worker_loop.close()
+            self._worker_loop = None
+        asyncio.set_event_loop(None)
+
+    def close(self) -> None:
+        """Shut down the worker executor and close its persistent event loop."""
+        if self._executor is not None:
+            try:
+                if self._worker_loop is not None:
+                    self._executor.submit(self._close_worker_loop).result()
+            finally:
+                self._executor.shutdown(wait=True)
+                self._executor = None
+        elif self._worker_loop is not None:
+            self._close_worker_loop()
 
     def select_action(
         self,
