@@ -367,6 +367,27 @@ class TestExtractBattleState(unittest.TestCase):
         self.assertTrue(state2.opponent_has_sleep)
         self.assertEqual(state2.outspeeds, 0.0)
 
+    def test_recharge_move_missing_priority_does_not_raise(self) -> None:
+        battle = Battle(
+            "battle-gen1randombattle-recharge",
+            "player1",
+            logging.getLogger("test_state"),
+            gen=1,
+        )
+        my_active = _make_gen1_pokemon("snorlax", active=True)
+        recharge_move = Move("recharge", gen=1)
+        opp_active = _make_gen1_pokemon("chansey", active=True)
+
+        battle._team = {"p1: Snorlax": my_active}
+        battle._available_moves = [recharge_move]
+        battle._available_switches = []
+        battle._opponent_team = {"p2: Chansey": opp_active}
+
+        state = extract_battle_state(battle)
+        self.assertEqual(len(state.my_moves), 1)
+        self.assertFalse(state.my_moves[0].has_priority)
+        self.assertEqual(state.my_moves[0].expected_damage, 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

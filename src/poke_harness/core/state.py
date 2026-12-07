@@ -116,6 +116,13 @@ def _is_self_target(move: Move) -> bool:
     return target == Target.SELF or (isinstance(target, str) and target.lower() == "self")
 
 
+def _move_priority(move: Move) -> int:
+    try:
+        return int(move.priority or 0)
+    except KeyError:
+        return int((getattr(move, "entry", None) or {}).get("priority", 0))
+
+
 def _boost_multiplier(stage: int) -> float:
     stage = max(-6, min(6, int(stage)))
     return (2.0 + stage) / 2.0 if stage >= 0 else 2.0 / (2.0 - stage)
@@ -185,7 +192,7 @@ def _extract_move_info(
         any(v > 0 for v in (move.self_boost or {}).values())
         or (self_target and any(v > 0 for v in (move.boosts or {}).values()))
     )
-    has_priority = bool((move.priority or 0) > 0)
+    has_priority = _move_priority(move) > 0
 
     if category_name == "status" or move.base_power <= 0:
         expected_damage = 0.0
