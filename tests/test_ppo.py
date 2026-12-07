@@ -609,6 +609,27 @@ class TrainPPOScriptTests(unittest.TestCase):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 self.train_ppo.parse_args(bad_argv)
 
+    def test_parse_args_ppo_hyperparam_flags(self) -> None:
+        defaults = self.train_ppo.parse_args([])
+        self.assertEqual(defaults.batch_size, 64)
+        self.assertAlmostEqual(defaults.entropy_coef, 0.01)
+        self.assertEqual(defaults.epochs, 4)
+
+        custom = self.train_ppo.parse_args(
+            ["--batch-size", "256", "--entropy-coef", "0.015", "--epochs", "6"]
+        )
+        self.assertEqual(custom.batch_size, 256)
+        self.assertAlmostEqual(custom.entropy_coef, 0.015)
+        self.assertEqual(custom.epochs, 6)
+
+        for bad_argv in (
+            ["--batch-size", "0"],
+            ["--epochs", "0"],
+            ["--entropy-coef", "-0.1"],
+        ):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.train_ppo.parse_args(bad_argv)
+
 
 if __name__ == "__main__":
     unittest.main()

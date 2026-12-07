@@ -451,7 +451,13 @@ async def run_training(args: argparse.Namespace) -> None:
     """Run online PPO training against the selected Showdown opponent."""
     hidden_sizes = _parse_hidden_sizes(args.hidden_sizes)
     model = build_or_load_model(hidden_sizes, init_from=args.init_from, device="cpu")
-    config = PPOConfig(lr=args.lr, shaping_weight=args.shaping_weight)
+    config = PPOConfig(
+        lr=args.lr,
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        entropy_coef=args.entropy_coef,
+        shaping_weight=args.shaping_weight,
+    )
     trainer = PPOTrainer(model=model, config=config, device="cpu")
     buffer = RolloutBuffer()
 
@@ -467,11 +473,16 @@ async def run_training(args: argparse.Namespace) -> None:
         account_configuration=opponent_account,
         max_concurrent_battles=args.max_concurrent,
     )
-    log_interval = (
-        1
-        if args.episodes <= 10
-        else (min(50, args.save_every) if args.save_every > 0 else 50)
-    )
+    if args.episodes <= 10:
+        log_interval = 1
+    elif args.episodes >= 1000:
+        log_interval = (
+            args.save_every
+            if args.save_every > 0
+            else max(50, args.episodes // 20)
+        )
+    else:
+        log_interval = min(50, args.save_every) if args.save_every > 0 else 50
     player = PPOTrainingPlayer(
         trainer=trainer,
         buffer=buffer,
@@ -551,6 +562,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Number of transitions per PPO rollout update (default: 512).",
     )
     parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=64,
+        help="Minibatch size for PPO updates (default: 64).",
+    )
+    parser.add_argument(
+        "--entropy-coef",
+        type=float,
+        default=0.01,
+        help="Entropy bonus coefficient for PPO updates (default: 0.01).",
+    )
+    parser.add_argument(
+        "--epochs",
+        type=int,
+        default=4,
+        help="Number of PPO optimization epochs per rollout update (default: 4).",
+    )
+    parser.add_argument(
         "--shaping-weight",
         type=float,
         default=1.0,
@@ -603,6 +632,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--episodes must be a positive integer.")
     if args.rollout_steps <= 0:
         parser.error("--rollout-steps must be a positive integer.")
+    if args.batch_size <= 0:
+        parser.error("--batch-size must be a positive integer.")
+    if args.entropy_coef < 0.0:
+        parser.error("--entropy-coef must be >= 0.0.")
+    if args.epochs <= 0:
+        parser.error("--epochs must be a positive integer.")
     if args.save_every < 0:
         parser.error("--save-every must be a non-negative integer.")
     if args.max_concurrent < 1:
