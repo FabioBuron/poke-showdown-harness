@@ -181,3 +181,58 @@ class TestMetricsStore(unittest.TestCase):
         ctx_store.close()
         with self.assertRaises(RuntimeError):
             ctx_store.get_agent_summary("agent_ctx")
+
+    def test_get_leaderboard_aggregation_tiebreak_filtering_and_no_turns(self) -> None:
+        # agent_alpha vs heuristic: 1 win (1 turn), 1 loss (4 turns) -> win_rate=0.5, avg_remaining_diff=(-2+3)/2=+0.5
+        self.store.log_battle("a-h-1", "agent_alpha", "heuristic", True, 1, 4, 1)  # diff = +3
+        self.store.log_turn("a-h-1", 1, "agent_alpha", "move 1", latency_ms=100.0, used_fallback=False, input_tokens=100, output_tokens=20)
+        self.store.log_battle("a-h-2", "agent_alpha", "heuristic", False, 4, 0, 2)  # diff = -2
+        self.store.log_turn("a-h-2", 1, "agent_alpha", "move 1", latency_ms=200.0, used_fallback=True, input_tokens=150, output_tokens=30)
+        self.store.log_turn("a-h-2", 2, "agent_alpha", "move 2", latency_ms=300.0, used_fallback=False, input_tokens=200, output_tokens=40)
+        self.store.log_turn("a-h-2", 3, "agent_alpha", "move 3", latency_ms=400.0, used_fallback=True, input_tokens=250, output_tokens=50)
+        self.store.log_turn("a-h-2", 4, "agent_alpha", "move 4", latency_ms=500.0, used_fallback=False, input_tokens=300, output_tokens=60)
+
+        # agent_beta vs heuristic: same win_rate=0.5, higher avg_remaining_diff=+1.0 -> should rank above agent_alpha
+        self.store.log_battle("b-h-1", "agent_beta", "heuristic", True, 1, 5, 1)  # diff = +4
+        self.store.log_turn("b-h-1", 1, "agent_beta", "move 1", latency_ms=50.0, used_fallback=False, input_tokens=80, output_tokens=20)
+        self.store.log_battle("b-h-2", "agent_beta", "heuristic", False, 1, 0, 2)  # diff = -2
+        self.store.log_turn("b-h-2", 1, "agent_beta", "move 2", latency_ms=150.0, used_fallback=False, input_tokens=120, output_tokens=30)
+
+        # agent_gamma vs random: 1 win, 0 logged turns -> win_rate=1.0, 0.0 turn metrics
+        self.store.log_battle("g-r-1", "agent_gamma", "random", True, 0, 6, 0)
+
+        all_rows = self.store.get_leaderboard()
+        self.assertEqual(
+            [(r["agent_name"], r["opponent_name"]) for r in all_rows],
+            [
+                ("agent_gamma", "random"),
+                ("agent_beta", "heuristic"),
+                ("agent_alpha", "heuristic"),
+            ],
+        )
+
+        gamma_row = all_rows[0]
+        self.assertEqual(gamma_row["total_battles"], 1)
+        self.assertEqual(gamma_row["wins"], 1)
+        self.assertAlmostEqual(gamma_row["win_rate"], 1.0)
+        self.assertAlmostEqual(gamma_row["avg_remaining_diff"], 6.0)
+        self.assertAlmostEqual(gamma_row["avg_latency_ms"], 0.0)
+        self.assertAlmostEqual(gamma_row["avg_tokens_per_turn"], 0.0)
+        self.assertEqual(gamma_row["total_fallbacks"], 0)
+
+        heuristic_rows = self.store.get_leaderboard(opponent_name="heuristic")
+        self.assertEqual(len(heuristic_rows), 2)
+        self.assertEqual(heuristic_rows[0]["agent_name"], "agent_beta")
+        self.assertEqual(heuristic_rows[1]["agent_name"], "agent_alpha")
+
+        alpha = heuristic_rows[1]
+        self.assertEqual(alpha["total_battles"], 2)
+        self.assertEqual(alpha["wins"], 1)
+        self.assertAlmostEqual(alpha["win_rate"], 0.5)
+        self.assertAlmostEqual(alpha["avg_remaining_diff"], 0.5)
+        self.assertAlmostEqual(alpha["avg_latency_ms"], 300.0)
+        # (120 + 180 + 240 + 300 + 360) / 5 = 240.0
+        self.assertAlmostEqual(alpha["avg_tokens_per_turn"], 240.0)
+        self.assertEqual(alpha["total_fallbacks"], 2)
+
+        self.assertEqual(self.store.get_leaderboard(opponent_name="nonexistent"), [])

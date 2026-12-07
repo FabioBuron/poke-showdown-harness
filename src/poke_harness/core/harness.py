@@ -44,10 +44,12 @@ class HarnessPlayer(Player):
         self,
         agent_name: str,
         metrics_store: MetricsStore,
+        opponent_name: str | None = None,
         **kwargs: Any,
     ) -> None:
         self.agent_name = agent_name
         self.metrics_store = metrics_store
+        self.opponent_name = opponent_name
         self._battle_started_at: dict[str, datetime] = {}
         super().__init__(**kwargs)
 
@@ -130,7 +132,7 @@ class HarnessPlayer(Player):
 
         finished_at = _utc_now_naive()
         started_at = self._battle_started_at.pop(battle.battle_tag, finished_at)
-        opponent_name = battle.opponent_username or "unknown"
+        opponent_name = self.opponent_name or battle.opponent_username or "unknown"
 
         self.metrics_store.log_battle(
             battle_id=battle.battle_tag,

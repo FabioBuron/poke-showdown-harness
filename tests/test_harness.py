@@ -324,6 +324,45 @@ class TestHarnessPlayer(unittest.TestCase):
         self.assertFalse(rows[0][2])
         self.assertEqual(rows[1], (2, "switch:snorlax", False))
 
+    def test_opponent_name_override_and_fallback(self) -> None:
+        battle_override = _make_battle(
+            battle_tag="battle-opp-override",
+            won=True,
+            opponent_username="SimpleHeuristics 1",
+        )
+        player_override = _StubHarnessPlayer(
+            AgentDecision(action_id="move:thunderbolt"),
+            agent_name="agent-override",
+            metrics_store=self.store,
+            opponent_name="heuristic",
+            start_listening=False,
+        )
+        player_override._battle_finished_callback(battle_override)
+
+        battle_default = _make_battle(
+            battle_tag="battle-opp-default",
+            won=False,
+            opponent_username="SimpleHeuristics 2",
+        )
+        player_default = _StubHarnessPlayer(
+            AgentDecision(action_id="move:thunderbolt"),
+            agent_name="agent-default",
+            metrics_store=self.store,
+            start_listening=False,
+        )
+        player_default._battle_finished_callback(battle_default)
+
+        rows = self.store._require_conn().execute(
+            "SELECT battle_id, opponent_name FROM battles ORDER BY battle_id ASC"
+        ).fetchall()
+        self.assertEqual(
+            rows,
+            [
+                ("battle-opp-default", "SimpleHeuristics 2"),
+                ("battle-opp-override", "heuristic"),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

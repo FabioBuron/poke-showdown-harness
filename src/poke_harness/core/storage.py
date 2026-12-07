@@ -207,6 +207,81 @@ class MetricsStore:
             "total_fallbacks": total_fallbacks,
         }
 
+    def get_leaderboard(self, opponent_name: str | None = None) -> list[dict[str, Any]]:
+        """Return aggregated leaderboard rows grouped by (agent_name, opponent_name)."""
+        conn = self._require_conn()
+
+        if opponent_name is not None:
+            battle_where = "WHERE opponent_name = ?"
+            turn_where = "WHERE b.opponent_name = ?"
+            params: list[Any] = [opponent_name, opponent_name]
+        else:
+            battle_where = ""
+            turn_where = ""
+            params = []
+
+        rows = conn.execute(
+            f"""
+            WITH battle_stats AS (
+                SELECT
+                    agent_name,
+                    opponent_name,
+                    COUNT(*) AS total_battles,
+                    COALESCE(SUM(CASE WHEN won THEN 1 ELSE 0 END), 0) AS wins,
+                    COALESCE(AVG(CASE WHEN won THEN 1.0 ELSE 0.0 END), 0.0) AS win_rate,
+                    COALESCE(AVG(my_remaining_pokemon - opponent_remaining_pokemon), 0.0) AS avg_remaining_diff
+                FROM battles
+                {battle_where}
+                GROUP BY agent_name, opponent_name
+            ),
+            turn_stats AS (
+                SELECT
+                    b.agent_name AS agent_name,
+                    b.opponent_name AS opponent_name,
+                    COALESCE(AVG(t.latency_ms), 0.0) AS avg_latency_ms,
+                    COALESCE(AVG(t.input_tokens + t.output_tokens), 0.0) AS avg_tokens_per_turn,
+                    COALESCE(SUM(CASE WHEN t.used_fallback THEN 1 ELSE 0 END), 0) AS total_fallbacks
+                FROM turns t
+                INNER JOIN battles b
+                    ON t.battle_id = b.battle_id
+                    AND t.agent_name = b.agent_name
+                {turn_where}
+                GROUP BY b.agent_name, b.opponent_name
+            )
+            SELECT
+                bs.agent_name,
+                bs.opponent_name,
+                bs.total_battles,
+                bs.wins,
+                bs.win_rate,
+                bs.avg_remaining_diff,
+                COALESCE(ts.avg_latency_ms, 0.0) AS avg_latency_ms,
+                COALESCE(ts.avg_tokens_per_turn, 0.0) AS avg_tokens_per_turn,
+                COALESCE(ts.total_fallbacks, 0) AS total_fallbacks
+            FROM battle_stats bs
+            LEFT JOIN turn_stats ts
+                ON bs.agent_name = ts.agent_name
+                AND bs.opponent_name = ts.opponent_name
+            ORDER BY bs.win_rate DESC, bs.avg_remaining_diff DESC, bs.agent_name ASC
+            """,
+            params,
+        ).fetchall()
+
+        return [
+            {
+                "agent_name": str(row[0]),
+                "opponent_name": str(row[1]),
+                "total_battles": int(row[2]),
+                "wins": int(row[3]),
+                "win_rate": float(row[4]),
+                "avg_remaining_diff": float(row[5]),
+                "avg_latency_ms": float(row[6]),
+                "avg_tokens_per_turn": float(row[7]),
+                "total_fallbacks": int(row[8]),
+            }
+            for row in rows
+        ]
+
     def close(self) -> None:
         """Close the DuckDB connection idempotently."""
         if self._conn is not None:
