@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
@@ -14,6 +17,18 @@ from pydantic_ai.models import Model
 from poke_harness.core.harness import AgentDecision, HarnessPlayer
 from poke_harness.core.state import BattleState
 from poke_harness.core.storage import MetricsStore
+
+logger = logging.getLogger(__name__)
+
+
+def _sanitize_error(exc: BaseException) -> str:
+    """Mask Google/Gemini API keys if present in an exception message."""
+    msg = str(exc)
+    for env_var in ("GOOGLE_API_KEY", "GEMINI_API_KEY"):
+        secret = os.environ.get(env_var, "")
+        if secret:
+            msg = msg.replace(secret, "***")
+    return msg
 
 _SYSTEM_INSTRUCTIONS = """\
 You are a competitive Gen 1 Pokémon battle agent.
@@ -53,10 +68,14 @@ class LLMHarnessPlayer(HarnessPlayer):
         metrics_store: MetricsStore,
         model_name: str | Model = "google-gla:gemini-2.5-flash",
         retries: int = 1,
+        retry_wait_seconds: float = 1.5,
+        api_retry_attempts: int = 1,
         **kwargs: Any,
     ) -> None:
         self.model_name = model_name
         self.retries = retries
+        self.retry_wait_seconds = retry_wait_seconds
+        self.api_retry_attempts = api_retry_attempts
         self._executor: ThreadPoolExecutor | None = None
         self._worker_loop: asyncio.AbstractEventLoop | None = None
         super().__init__(agent_name=agent_name, metrics_store=metrics_store, **kwargs)
@@ -140,24 +159,53 @@ class LLMHarnessPlayer(HarnessPlayer):
         )
         deps = TurnDeps(legal_action_ids=legal_action_ids)
 
-        try:
-            result = self._run_agent_sync(prompt, deps)
-            usage = result.usage
-            input_tokens = int(usage.input_tokens or 0)
-            output_tokens = int(usage.output_tokens or 0)
-            retries = max(0, (usage.requests or 1) - 1)
-            return AgentDecision(
-                action_id=result.output.action_id,
-                retries=retries,
-                used_fallback=False,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-            )
-        except (UnexpectedModelBehavior, Exception):
-            return AgentDecision(
-                action_id="",
-                retries=self.retries,
-                used_fallback=True,
-                input_tokens=0,
-                output_tokens=0,
-            )
+        total_attempts = 1 + max(0, self.api_retry_attempts)
+        for attempt in range(total_attempts):
+            try:
+                result = self._run_agent_sync(prompt, deps)
+                usage = result.usage
+                input_tokens = int(usage.input_tokens or 0)
+                output_tokens = int(usage.output_tokens or 0)
+                retries = max(0, (usage.requests or 1) - 1) + attempt
+                return AgentDecision(
+                    action_id=result.output.action_id,
+                    retries=retries,
+                    used_fallback=False,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                )
+            except (UnexpectedModelBehavior, Exception) as exc:
+                sanitized = _sanitize_error(exc)
+                if attempt + 1 < total_attempts:
+                    logger.warning(
+                        "LLM turn error for %s (turn %s, attempt %d/%d): %s: %s. "
+                        "Waiting %.2fs before retrying.",
+                        self.agent_name,
+                        state.turn,
+                        attempt + 1,
+                        total_attempts,
+                        type(exc).__name__,
+                        sanitized,
+                        self.retry_wait_seconds,
+                    )
+                    if self.retry_wait_seconds > 0:
+                        time.sleep(self.retry_wait_seconds)
+                else:
+                    logger.warning(
+                        "LLM turn error for %s (turn %s, attempt %d/%d): %s: %s. "
+                        "All attempts exhausted; using automatic fallback.",
+                        self.agent_name,
+                        state.turn,
+                        attempt + 1,
+                        total_attempts,
+                        type(exc).__name__,
+                        sanitized,
+                    )
+
+        return AgentDecision(
+            action_id="",
+            retries=self.retries,
+            used_fallback=True,
+            input_tokens=0,
+            output_tokens=0,
+        )

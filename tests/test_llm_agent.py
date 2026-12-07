@@ -5,6 +5,7 @@ import threading
 import unittest
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 from poke_env.battle import Move, Pokemon
 from poke_env.player.battle_order import BattleOrder
@@ -185,6 +186,7 @@ class TestLLMHarnessPlayer(unittest.TestCase):
             metrics_store=self.store,
             model_name=FunctionModel(fn),
             retries=2,
+            retry_wait_seconds=0.0,
             start_listening=False,
         )
         self.addCleanup(player.close)
@@ -209,6 +211,7 @@ class TestLLMHarnessPlayer(unittest.TestCase):
             metrics_store=self.store,
             model_name=FunctionModel(fn),
             retries=1,
+            retry_wait_seconds=0.0,
             start_listening=False,
         )
         self.addCleanup(player.close)
@@ -283,3 +286,45 @@ class TestLLMHarnessPlayer(unittest.TestCase):
             self.assertEqual(chosen_action, "move:thunderwave")
             self.assertEqual(retries, 0)
             self.assertFalse(used_fallback)
+
+    def test_transient_api_error_waits_and_recovers_on_retry(self) -> None:
+        calls = 0
+
+        def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("503 UNAVAILABLE")
+            return _tool_response(info, "move:thunderbolt", "Recover after backoff.")
+
+        player = LLMHarnessPlayer(
+            agent_name="llm-test",
+            metrics_store=self.store,
+            model_name=FunctionModel(fn),
+            retries=1,
+            retry_wait_seconds=1.5,
+            api_retry_attempts=1,
+            start_listening=False,
+        )
+        self.addCleanup(player.close)
+        battle = _make_battle(turn=5)
+
+        with (
+            patch("poke_harness.agents.llm_agent.time.sleep") as mock_sleep,
+            self.assertLogs("poke_harness.agents.llm_agent", level="WARNING") as logs,
+        ):
+            order = player.choose_move(battle)
+
+        self.assertIsInstance(order, BattleOrder)
+        self.assertEqual(calls, 2)
+        mock_sleep.assert_called_once_with(1.5)
+        self.assertTrue(any("503 UNAVAILABLE" in msg for msg in logs.output))
+
+        rows = self._fetch_turns()
+        self.assertEqual(len(rows), 1)
+        chosen_action, retries, used_fallback, input_tokens, output_tokens = rows[0]
+        self.assertEqual(chosen_action, "move:thunderbolt")
+        self.assertEqual(retries, 1)
+        self.assertFalse(used_fallback)
+        self.assertGreater(input_tokens, 0)
+        self.assertGreater(output_tokens, 0)
