@@ -1,4 +1,4 @@
-"""PyTorch Actor-Critic network with action masking and checkpoint utilities."""
+"""PyTorch Actor-Critic networks with action masking and checkpoint utilities."""
 
 from __future__ import annotations
 
@@ -10,51 +10,37 @@ from torch import nn
 from torch.distributions import Categorical
 
 from poke_harness.core.actions import ACTION_SPACE_SIZE
-from poke_harness.core.features import FEATURE_DIM
+from poke_harness.core.features import (
+    BENCH_FEAT_DIM,
+    BENCH_SLOTS,
+    CONTEXT_DIM,
+    FEATURE_DIM,
+    MOVE_FEAT_DIM,
+    MOVE_SLOTS,
+)
 
 
-class ActorCriticNet(nn.Module):
-    """Shared-trunk MLP Actor-Critic network with legal-action logit masking."""
+def _ortho_linear(in_features: int, out_features: int, gain: float) -> nn.Linear:
+    """Create a ``nn.Linear`` layer with orthogonal weight init and zero bias."""
+    layer = nn.Linear(in_features, out_features)
+    nn.init.orthogonal_(layer.weight, gain=gain)
+    nn.init.constant_(layer.bias, 0.0)
+    return layer
 
-    def __init__(
-        self,
-        input_dim: int = FEATURE_DIM,
-        action_dim: int = ACTION_SPACE_SIZE,
-        hidden_sizes: tuple[int, ...] = (128, 128),
-    ) -> None:
-        super().__init__()
-        if not hidden_sizes:
-            raise ValueError("hidden_sizes must be non-empty")
 
-        self.input_dim = input_dim
-        self.action_dim = action_dim
-        self.hidden_sizes = tuple(hidden_sizes)
+def _masked_max_pool(emb: torch.Tensor, exists: torch.Tensor) -> torch.Tensor:
+    """Max-pool ``emb`` ``(B, S, H)`` over slots where ``exists`` ``(B, S)`` is True.
 
-        layers: list[nn.Module] = []
-        in_dim = input_dim
-        for hidden_dim in self.hidden_sizes:
-            linear = nn.Linear(in_dim, hidden_dim)
-            nn.init.orthogonal_(linear.weight, gain=math.sqrt(2.0))
-            nn.init.constant_(linear.bias, 0.0)
-            layers.append(linear)
-            layers.append(nn.Tanh())
-            in_dim = hidden_dim
+    Rows with no existing slots return exact zeros without ``-1e9`` or ``NaN`` leakage.
+    """
+    masked = emb.masked_fill(~exists.unsqueeze(-1), -1e9)
+    max_vals = masked.max(dim=1).values
+    has_any = exists.any(dim=1, keepdim=True)
+    return torch.where(has_any, max_vals, torch.zeros_like(max_vals))
 
-        self.trunk = nn.Sequential(*layers)
-        self.actor_head = nn.Linear(in_dim, action_dim)
-        self.critic_head = nn.Linear(in_dim, 1)
 
-        nn.init.orthogonal_(self.actor_head.weight, gain=0.01)
-        nn.init.constant_(self.actor_head.bias, 0.0)
-        nn.init.orthogonal_(self.critic_head.weight, gain=1.0)
-        nn.init.constant_(self.critic_head.bias, 0.0)
-
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return raw policy logits ``(B, action_dim)`` and state values ``(B,)``."""
-        features = self.trunk(x)
-        logits = self.actor_head(features)
-        value = self.critic_head(features).squeeze(-1)
-        return logits, value
+class _ActorCriticBase(nn.Module):
+    """Shared masked-action distribution, sampling, and evaluation methods."""
 
     def _mask_logits(
         self,
@@ -106,33 +92,194 @@ class ActorCriticNet(nn.Module):
         return dist.log_prob(actions), dist.entropy(), values
 
 
-def save_checkpoint(path: str | Path, model: ActorCriticNet) -> None:
+class ActorCriticNet(_ActorCriticBase):
+    """Shared-trunk MLP Actor-Critic network with legal-action logit masking."""
+
+    def __init__(
+        self,
+        input_dim: int = FEATURE_DIM,
+        action_dim: int = ACTION_SPACE_SIZE,
+        hidden_sizes: tuple[int, ...] = (128, 128),
+    ) -> None:
+        super().__init__()
+        if not hidden_sizes:
+            raise ValueError("hidden_sizes must be non-empty")
+
+        self.input_dim = input_dim
+        self.action_dim = action_dim
+        self.hidden_sizes = tuple(hidden_sizes)
+
+        layers: list[nn.Module] = []
+        in_dim = input_dim
+        for hidden_dim in self.hidden_sizes:
+            layers.append(_ortho_linear(in_dim, hidden_dim, gain=math.sqrt(2.0)))
+            layers.append(nn.Tanh())
+            in_dim = hidden_dim
+
+        self.trunk = nn.Sequential(*layers)
+        self.actor_head = _ortho_linear(in_dim, action_dim, gain=0.01)
+        self.critic_head = _ortho_linear(in_dim, 1, gain=1.0)
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return raw policy logits ``(B, action_dim)`` and state values ``(B,)``."""
+        features = self.trunk(x)
+        logits = self.actor_head(features)
+        value = self.critic_head(features).squeeze(-1)
+        return logits, value
+
+
+class SlotActorCriticNet(_ActorCriticBase):
+    """Slot-equivariant Actor-Critic network with shared move and bench encoders."""
+
+    def __init__(
+        self,
+        hidden_dim: int = 128,
+        context_dim: int = CONTEXT_DIM,
+        move_slots: int = MOVE_SLOTS,
+        move_dim: int = MOVE_FEAT_DIM,
+        bench_slots: int = BENCH_SLOTS,
+        bench_dim: int = BENCH_FEAT_DIM,
+    ) -> None:
+        super().__init__()
+        if hidden_dim <= 0:
+            raise ValueError("hidden_dim must be positive")
+
+        self.hidden_dim = hidden_dim
+        self.context_dim = context_dim
+        self.move_slots = move_slots
+        self.move_dim = move_dim
+        self.bench_slots = bench_slots
+        self.bench_dim = bench_dim
+        self.input_dim = context_dim + move_slots * move_dim + bench_slots * bench_dim
+        self.action_dim = move_slots + bench_slots
+
+        hidden_gain = math.sqrt(2.0)
+        self.context_encoder = nn.Sequential(
+            _ortho_linear(context_dim, hidden_dim, gain=hidden_gain),
+            nn.Tanh(),
+            _ortho_linear(hidden_dim, hidden_dim, gain=hidden_gain),
+            nn.Tanh(),
+        )
+        self.move_encoder = nn.Sequential(
+            _ortho_linear(hidden_dim + move_dim, hidden_dim, gain=hidden_gain),
+            nn.Tanh(),
+            _ortho_linear(hidden_dim, hidden_dim, gain=hidden_gain),
+            nn.Tanh(),
+        )
+        self.move_actor_head = _ortho_linear(hidden_dim, 1, gain=0.01)
+        self.bench_encoder = nn.Sequential(
+            _ortho_linear(hidden_dim + bench_dim, hidden_dim, gain=hidden_gain),
+            nn.Tanh(),
+            _ortho_linear(hidden_dim, hidden_dim, gain=hidden_gain),
+            nn.Tanh(),
+        )
+        self.bench_actor_head = _ortho_linear(hidden_dim, 1, gain=0.01)
+        self.critic_head = nn.Sequential(
+            _ortho_linear(3 * hidden_dim, hidden_dim, gain=hidden_gain),
+            nn.Tanh(),
+            _ortho_linear(hidden_dim, 1, gain=1.0),
+        )
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return raw policy logits and state values for 1D or batched 2D observations."""
+        squeeze_output = x.ndim == 1
+        if squeeze_output:
+            x = x.unsqueeze(0)
+
+        batch_size = x.shape[0]
+        moves_end = self.context_dim + self.move_slots * self.move_dim
+
+        ctx_in = x[:, : self.context_dim]
+        moves_in = x[:, self.context_dim : moves_end].reshape(
+            batch_size, self.move_slots, self.move_dim
+        )
+        bench_in = x[:, moves_end:].reshape(
+            batch_size, self.bench_slots, self.bench_dim
+        )
+
+        ctx = self.context_encoder(ctx_in)
+
+        ctx_moves = ctx.unsqueeze(1).expand(-1, self.move_slots, -1)
+        move_emb = self.move_encoder(torch.cat([ctx_moves, moves_in], dim=-1))
+        move_logits = self.move_actor_head(move_emb).squeeze(-1)
+
+        ctx_bench = ctx.unsqueeze(1).expand(-1, self.bench_slots, -1)
+        bench_emb = self.bench_encoder(torch.cat([ctx_bench, bench_in], dim=-1))
+        bench_logits = self.bench_actor_head(bench_emb).squeeze(-1)
+
+        logits = torch.cat([move_logits, bench_logits], dim=-1)
+
+        move_exists = moves_in[:, :, 0] > 0.5
+        bench_exists = bench_in[:, :, 0] > 0.5
+        move_pool = _masked_max_pool(move_emb, move_exists)
+        bench_pool = _masked_max_pool(bench_emb, bench_exists)
+
+        critic_in = torch.cat([ctx, move_pool, bench_pool], dim=-1)
+        value = self.critic_head(critic_in).squeeze(-1)
+
+        if squeeze_output:
+            return logits.squeeze(0), value.squeeze(0)
+        return logits, value
+
+
+PolicyNet = ActorCriticNet | SlotActorCriticNet
+
+
+def save_checkpoint(path: str | Path, model: PolicyNet) -> None:
     """Save model architecture config and state dict to ``path``."""
     ckpt_path = Path(path)
     ckpt_path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "config": {
-            "input_dim": model.input_dim,
-            "action_dim": model.action_dim,
-            "hidden_sizes": list(model.hidden_sizes),
-        },
-        "state_dict": model.state_dict(),
-    }
+    if isinstance(model, SlotActorCriticNet):
+        payload = {
+            "arch": "slot",
+            "config": {
+                "hidden_dim": model.hidden_dim,
+                "context_dim": model.context_dim,
+                "move_slots": model.move_slots,
+                "move_dim": model.move_dim,
+                "bench_slots": model.bench_slots,
+                "bench_dim": model.bench_dim,
+            },
+            "state_dict": model.state_dict(),
+        }
+    else:
+        payload = {
+            "arch": "mlp",
+            "config": {
+                "input_dim": model.input_dim,
+                "action_dim": model.action_dim,
+                "hidden_sizes": list(model.hidden_sizes),
+            },
+            "state_dict": model.state_dict(),
+        }
     torch.save(payload, ckpt_path)
 
 
 def load_checkpoint(
     path: str | Path,
     device: str | torch.device = "cpu",
-) -> ActorCriticNet:
-    """Load an ``ActorCriticNet`` checkpoint from ``path`` onto ``device`` in eval mode."""
+) -> PolicyNet:
+    """Load an Actor-Critic checkpoint from ``path`` onto ``device`` in eval mode."""
     payload = torch.load(Path(path), map_location=device, weights_only=True)
+    arch = payload.get("arch", "mlp")
     config = payload["config"]
-    model = ActorCriticNet(
-        input_dim=config["input_dim"],
-        action_dim=config["action_dim"],
-        hidden_sizes=tuple(config["hidden_sizes"]),
-    )
+    if arch == "slot":
+        model: PolicyNet = SlotActorCriticNet(
+            hidden_dim=config["hidden_dim"],
+            context_dim=config["context_dim"],
+            move_slots=config["move_slots"],
+            move_dim=config["move_dim"],
+            bench_slots=config["bench_slots"],
+            bench_dim=config["bench_dim"],
+        )
+    elif arch == "mlp":
+        model = ActorCriticNet(
+            input_dim=config["input_dim"],
+            action_dim=config["action_dim"],
+            hidden_sizes=tuple(config["hidden_sizes"]),
+        )
+    else:
+        raise ValueError(f"Unsupported checkpoint architecture: {arch!r}")
     model.load_state_dict(payload["state_dict"])
     model.to(device)
     model.eval()

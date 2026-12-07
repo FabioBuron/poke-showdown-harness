@@ -14,7 +14,7 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
-from poke_harness.agents.nn_model import ActorCriticNet, save_checkpoint
+from poke_harness.agents.nn_model import ActorCriticNet, SlotActorCriticNet, save_checkpoint
 from poke_harness.core.actions import ACTION_SPACE_SIZE
 from poke_harness.core.features import FEATURE_DIM
 from poke_harness.core.state import (
@@ -629,6 +629,66 @@ class TrainPPOScriptTests(unittest.TestCase):
         ):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 self.train_ppo.parse_args(bad_argv)
+
+    def test_slot_arch_ppo_update_parse_args_and_resume(self) -> None:
+        torch.manual_seed(17)
+        np.random.seed(17)
+
+        args = self.train_ppo.parse_args(["--arch", "slot", "--hidden-sizes", "128"])
+        self.assertEqual(args.arch, "slot")
+        self.assertEqual(self.train_ppo._parse_hidden_sizes(args.hidden_sizes), (128,))
+
+        model = self.train_ppo.build_or_load_model((128,), arch="slot")
+        self.assertIsInstance(model, SlotActorCriticNet)
+        self.assertEqual(model.hidden_dim, 128)
+
+        trainer = PPOTrainer(
+            model,
+            config=PPOConfig(epochs=2, batch_size=8, lr=1e-3),
+            device="cpu",
+        )
+        initial_params = [p.detach().clone() for p in model.parameters()]
+
+        buf = RolloutBuffer()
+        for step in range(16):
+            obs = np.random.rand(FEATURE_DIM).astype(np.float32)
+            mask = np.zeros(ACTION_SPACE_SIZE, dtype=bool)
+            mask[:4] = True
+            with torch.no_grad():
+                obs_t = torch.as_tensor(obs).unsqueeze(0)
+                mask_t = torch.as_tensor(mask).unsqueeze(0)
+                act_t, logp_t, val_t = model.act(obs_t, mask_t, deterministic=False)
+            done = step in (7, 15)
+            buf.add(
+                obs,
+                mask,
+                int(act_t.item()),
+                float(logp_t.item()),
+                1.0 if done else 0.05,
+                float(val_t.item()),
+                done,
+            )
+
+        metrics = trainer.update(buf, last_value=0.0)
+        for key, value in metrics.items():
+            self.assertTrue(math.isfinite(value), msg=f"{key} is not finite: {value}")
+        self.assertTrue(
+            any(
+                not torch.equal(before, after.detach())
+                for before, after in zip(initial_params, model.parameters(), strict=True)
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ckpt_path = Path(tmpdir) / "slot_resume.pt"
+            save_checkpoint(ckpt_path, model)
+            with redirect_stdout(io.StringIO()) as buf_out:
+                resumed = self.train_ppo.build_or_load_model(
+                    (128,), init_from=ckpt_path, device="cpu", arch="mlp"
+                )
+            self.assertIsInstance(resumed, SlotActorCriticNet)
+            self.assertTrue(resumed.training)
+            self.assertIn("arch=slot, hidden_dim=128", buf_out.getvalue())
 
 
 if __name__ == "__main__":

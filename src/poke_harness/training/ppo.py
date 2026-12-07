@@ -10,7 +10,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from poke_harness.agents.nn_model import ActorCriticNet
+from poke_harness.agents.nn_model import PolicyNet
 from poke_harness.core.state import BattleState
 
 _ALIVE_WEIGHT = 0.05
@@ -233,11 +233,11 @@ class RolloutBuffer:
 
 
 class PPOTrainer:
-    """Clipped-surrogate PPO optimizer over ``ActorCriticNet``."""
+    """Clipped-surrogate PPO optimizer over Actor-Critic policies."""
 
     def __init__(
         self,
-        model: ActorCriticNet,
+        model: PolicyNet,
         config: PPOConfig | None = None,
         device: str = "cpu",
     ) -> None:

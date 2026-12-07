@@ -19,7 +19,13 @@ from poke_env.battle import AbstractBattle, Pokemon
 from poke_env.player import Player, RandomPlayer, SimpleHeuristicsPlayer
 from poke_env.player.battle_order import BattleOrder
 
-from poke_harness.agents.nn_model import ActorCriticNet, load_checkpoint, save_checkpoint
+from poke_harness.agents.nn_model import (
+    ActorCriticNet,
+    PolicyNet,
+    SlotActorCriticNet,
+    load_checkpoint,
+    save_checkpoint,
+)
 from poke_harness.core.actions import action_index_to_order, get_action_mask
 from poke_harness.core.features import encode_battle_state
 from poke_harness.core.state import (
@@ -409,19 +415,28 @@ def build_or_load_model(
     hidden_sizes: tuple[int, ...],
     init_from: str | Path | None = None,
     device: str = "cpu",
-) -> ActorCriticNet:
-    """Create a fresh ActorCriticNet or resume from an existing checkpoint."""
+    arch: str = "mlp",
+) -> PolicyNet:
+    """Create a fresh Actor-Critic model or resume from an existing checkpoint."""
     if init_from is not None:
         model = load_checkpoint(init_from, device=device)
         model.train()
+        if isinstance(model, SlotActorCriticNet):
+            arch_info = f"arch=slot, hidden_dim={model.hidden_dim}"
+        else:
+            arch_info = f"arch=mlp, hidden_sizes={model.hidden_sizes}"
         print(
             f"Loaded checkpoint from {init_from} "
-            f"(input_dim={model.input_dim}, hidden_sizes={model.hidden_sizes}, "
+            f"(input_dim={model.input_dim}, {arch_info}, "
             f"action_dim={model.action_dim}).",
             flush=True,
         )
         return model
-    return ActorCriticNet(hidden_sizes=hidden_sizes)
+    if arch == "slot":
+        return SlotActorCriticNet(hidden_dim=hidden_sizes[0])
+    if arch == "mlp":
+        return ActorCriticNet(hidden_sizes=hidden_sizes)
+    raise ValueError(f"Unsupported architecture '{arch}'. Expected 'mlp' or 'slot'.")
 
 
 def build_opponent(
@@ -450,7 +465,12 @@ def build_opponent(
 async def run_training(args: argparse.Namespace) -> None:
     """Run online PPO training against the selected Showdown opponent."""
     hidden_sizes = _parse_hidden_sizes(args.hidden_sizes)
-    model = build_or_load_model(hidden_sizes, init_from=args.init_from, device="cpu")
+    model = build_or_load_model(
+        hidden_sizes,
+        init_from=args.init_from,
+        device="cpu",
+        arch=args.arch,
+    )
     config = PPOConfig(
         lr=args.lr,
         epochs=args.epochs,
@@ -548,6 +568,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=("random", "heuristic"),
         default="heuristic",
         help="Opponent type ('random' or 'heuristic', default: 'heuristic').",
+    )
+    parser.add_argument(
+        "--arch",
+        type=str,
+        choices=("mlp", "slot"),
+        default="mlp",
+        help="Policy network architecture ('mlp' or 'slot', default: 'mlp').",
     )
     parser.add_argument(
         "--hidden-sizes",
