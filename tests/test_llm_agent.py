@@ -19,8 +19,13 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
-from poke_harness.agents.llm_agent import LLMHarnessPlayer
+from poke_harness.agents.llm_agent import (
+    LLM_EXCLUDED_MOVE_FIELDS,
+    LLMHarnessPlayer,
+    serialize_state_for_llm,
+)
 from poke_harness.core.actions import get_legal_action_ids
+from poke_harness.core.state import extract_battle_state
 from poke_harness.core.storage import MetricsStore
 
 
@@ -328,3 +333,51 @@ class TestLLMHarnessPlayer(unittest.TestCase):
         self.assertFalse(used_fallback)
         self.assertGreater(input_tokens, 0)
         self.assertGreater(output_tokens, 0)
+
+    def test_llm_prompt_includes_tactical_fields_and_excludes_redundant_flags(self) -> None:
+        captured_prompts: list[str] = []
+
+        def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            for msg in messages:
+                if isinstance(msg, ModelRequest):
+                    for part in msg.parts:
+                        if hasattr(part, "content") and isinstance(part.content, str):
+                            captured_prompts.append(part.content)
+            return _tool_response(info, "move:thunderbolt", "Use STAB Thunderbolt.")
+
+        battle = _make_battle(turn=6)
+        state = extract_battle_state(battle)
+        serialized = serialize_state_for_llm(state)
+        for excluded in LLM_EXCLUDED_MOVE_FIELDS:
+            self.assertNotIn(excluded, serialized)
+        for expected_key in (
+            "outspeeds",
+            "opponent_has_sleep",
+            "expected_damage",
+            "base_hp",
+            "base_atk",
+            "base_def",
+            "base_spa",
+            "base_spd",
+            "offensive_multiplier",
+            "defensive_multiplier",
+        ):
+            self.assertIn(expected_key, serialized)
+
+        player = LLMHarnessPlayer(
+            agent_name="llm-test",
+            metrics_store=self.store,
+            model_name=FunctionModel(fn),
+            retries=1,
+            start_listening=False,
+        )
+        self.addCleanup(player.close)
+        player.choose_move(battle)
+
+        self.assertTrue(captured_prompts)
+        prompt_text = captured_prompts[0]
+        self.assertIn("outspeeds", prompt_text)
+        self.assertIn("opponent_has_sleep", prompt_text)
+        self.assertIn("expected_damage", prompt_text)
+        for excluded in LLM_EXCLUDED_MOVE_FIELDS:
+            self.assertNotIn(excluded, prompt_text)

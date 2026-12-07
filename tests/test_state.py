@@ -265,6 +265,108 @@ class TestExtractBattleState(unittest.TestCase):
         self.assertFalse(state.my_bench[0].fainted)
         self.assertFalse(state.my_bench[0].can_switch)
 
+    def test_gen1_tactical_move_flags_and_expected_damage(self) -> None:
+        battle = Battle(
+            "battle-gen1randombattle-tactical",
+            "player1",
+            logging.getLogger("test_state"),
+            gen=1,
+        )
+        # Snorlax vs Chansey: physical Body Slam should deal much higher expected_damage than Ice Beam.
+        my_active = _make_gen1_pokemon(
+            "snorlax",
+            move_ids=[
+                "bodyslam",
+                "icebeam",
+                "rest",
+                "amnesia",
+            ],
+            hp="100/100",
+            active=True,
+        )
+        opp_active = _make_gen1_pokemon("chansey", hp="100/100", active=True)
+        battle._team = {"p1: Snorlax": my_active}
+        battle._available_moves = list(my_active.moves.values())
+        battle._available_switches = []
+        battle._opponent_team = {"p2: Chansey": opp_active}
+
+        state = extract_battle_state(battle)
+        by_id = {m.id: m for m in state.my_moves}
+
+        self.assertGreater(by_id["bodyslam"].expected_damage, by_id["icebeam"].expected_damage)
+        self.assertFalse(by_id["bodyslam"].inflicts_paralyze)
+        self.assertFalse(by_id["bodyslam"].inflicts_sleep)
+
+        self.assertTrue(by_id["rest"].is_heal)
+        self.assertFalse(by_id["rest"].inflicts_sleep)
+        self.assertEqual(by_id["rest"].expected_damage, 0.0)
+
+        self.assertTrue(by_id["amnesia"].is_self_boost)
+        self.assertEqual(by_id["amnesia"].expected_damage, 0.0)
+
+        # Check active base stats & matchup multipliers
+        self.assertEqual(state.my_active.base_hp, 160)
+        self.assertEqual(state.my_active.base_atk, 110)
+        self.assertEqual(state.opponent_active.base_hp, 250)
+        self.assertEqual(state.opponent_active.base_def, 5)
+        self.assertEqual(state.my_active.offensive_multiplier, 1.0)
+        self.assertEqual(state.my_active.defensive_multiplier, 1.0)
+
+    def test_status_boost_priority_flags_sleep_clause_and_outspeeds(self) -> None:
+        battle = Battle(
+            "battle-gen1randombattle-status",
+            "player1",
+            logging.getLogger("test_state"),
+            gen=1,
+        )
+        my_active = _make_gen1_pokemon(
+            "venusaur",
+            move_ids=["sleeppowder", "thunderwave", "toxic", "swordsdance", "quickattack"],
+            active=True,
+        )
+        # Venusaur base_speed 80, Alakazam base_speed 120 -> normally Alakazam outspeeds.
+        # With Alakazam paralyzed (0.25x -> 30), Venusaur outspeeds!
+        opp_active = _make_gen1_pokemon(
+            "alakazam",
+            active=True,
+            status=Status.PAR,
+        )
+        opp_fainted = _make_gen1_pokemon(
+            "gengar",
+            hp="0/100",
+            status=Status.FNT,
+        )
+        battle._team = {"p1: Venusaur": my_active}
+        battle._available_moves = list(my_active.moves.values())
+        battle._available_switches = []
+        battle._opponent_team = {
+            "p2: Alakazam": opp_active,
+            "p2: Gengar": opp_fainted,
+        }
+
+        state = extract_battle_state(battle)
+        by_id = {m.id: m for m in state.my_moves}
+
+        self.assertTrue(by_id["sleeppowder"].inflicts_sleep)
+        self.assertTrue(by_id["thunderwave"].inflicts_paralyze)
+        self.assertTrue(by_id["toxic"].inflicts_other_status)
+        self.assertTrue(by_id["swordsdance"].is_self_boost)
+        self.assertTrue(by_id["quickattack"].has_priority)
+
+        # Fainted sleeping opponent does NOT trigger Sleep Clause
+        self.assertFalse(state.opponent_has_sleep)
+        # Paralyzed Alakazam (30 eff speed) is slower than Venusaur (80 eff speed)
+        self.assertEqual(state.outspeeds, 1.0)
+
+        # Alive sleeping opponent DOES trigger Sleep Clause, and +6 speed boost flips outspeeds
+        opp_alive_sleep = _make_gen1_pokemon("snorlax", hp="50/100", status=Status.SLP)
+        opp_active._status = None
+        opp_active._boosts["spe"] = 2  # 120 * 2 = 240 > 80
+        battle._opponent_team["p2: Snorlax"] = opp_alive_sleep
+        state2 = extract_battle_state(battle)
+        self.assertTrue(state2.opponent_has_sleep)
+        self.assertEqual(state2.outspeeds, 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

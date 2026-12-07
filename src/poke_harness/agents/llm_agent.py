@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import time
@@ -30,12 +31,36 @@ def _sanitize_error(exc: BaseException) -> str:
             msg = msg.replace(secret, "***")
     return msg
 
+LLM_EXCLUDED_MOVE_FIELDS: frozenset[str] = frozenset(
+    {
+        "inflicts_sleep",
+        "inflicts_paralyze",
+        "inflicts_other_status",
+        "is_heal",
+        "is_self_boost",
+        "has_priority",
+    }
+)
+
+
+def serialize_state_for_llm(state: BattleState) -> str:
+    """Serialize ``BattleState`` for the LLM prompt without redundant move boolean flags."""
+    payload = state.model_dump(
+        exclude={
+            "my_moves": {"__all__": set(LLM_EXCLUDED_MOVE_FIELDS)},
+            "opponent_active": {"offensive_multiplier", "defensive_multiplier"},
+        }
+    )
+    return json.dumps(payload, separators=(",", ":"))
+
+
 _SYSTEM_INSTRUCTIONS = """\
 You are a competitive Gen 1 Pokémon battle agent.
 Analyze the provided BattleState JSON and select the optimal action.
 Key precomputed fields:
-- my_moves: `type_multiplier`, `is_stab`, `base_power`, `accuracy`, `category`.
-- my_active / opponent_active: `hp_fraction`, `types`, `status`, `boosts`, `base_speed`.
+- global: `outspeeds` (1.0=you are faster, 0.0=opponent is faster, 0.5=tie, accounting for boosts and paralysis), `opponent_has_sleep` (Sleep Clause: true if an opponent Pokémon is already asleep).
+- my_moves: `expected_damage` (normalized estimate accounting for STAB, effectiveness, and stat boosts/defenses), `type_multiplier`, `is_stab`, `base_power`, `accuracy`, `category`.
+- my_active / opponent_active: `hp_fraction`, `types`, `status`, `boosts`, base stats (`base_hp`, `base_atk`, `base_def`, `base_spa`, `base_spd`, `base_speed`), plus `offensive_multiplier` and `defensive_multiplier` on `my_active`.
 - my_bench: `offensive_multiplier`, `defensive_multiplier`, `can_switch`, `fainted`.
 - `force_switch`: when true, you must switch to a healthy bench Pokémon with `can_switch=true`.
 
@@ -154,7 +179,7 @@ class LLMHarnessPlayer(HarnessPlayer):
             return AgentDecision(action_id=None, retries=0, used_fallback=True)
 
         prompt = (
-            f"BattleState:\n{state.model_dump_json()}\n\n"
+            f"BattleState:\n{serialize_state_for_llm(state)}\n\n"
             f"legal_action_ids: {legal_action_ids}"
         )
         deps = TurnDeps(legal_action_ids=legal_action_ids)

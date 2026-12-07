@@ -14,6 +14,7 @@ from poke_harness.core.features import (
     FEATURE_DIM,
     GLOBAL_FEATURE_DIM,
     MOVE_FEATURE_DIM,
+    MY_ACTIVE_MATCHUP_DIM,
     NUM_BENCH_SLOTS,
     NUM_MOVE_SLOTS,
     STATUS_ORDER,
@@ -89,7 +90,7 @@ def _make_bench(
 
 class TestEncodeBattleState(unittest.TestCase):
     def test_dtype_and_shape(self) -> None:
-        self.assertEqual(FEATURE_DIM, 85)
+        self.assertEqual(FEATURE_DIM, 127)
         state = BattleState(
             turn=1,
             my_active=_make_active(),
@@ -130,7 +131,7 @@ class TestEncodeBattleState(unittest.TestCase):
         self.assertEqual(full_vec.shape, (FEATURE_DIM,))
         self.assertEqual(sparse_vec.shape, (FEATURE_DIM,))
 
-        moves_start = GLOBAL_FEATURE_DIM + 2 * ACTIVE_FEATURE_DIM
+        moves_start = GLOBAL_FEATURE_DIM + 2 * ACTIVE_FEATURE_DIM + MY_ACTIVE_MATCHUP_DIM
         bench_start = moves_start + NUM_MOVE_SLOTS * MOVE_FEATURE_DIM
 
         # Move slots 1..3 must be exact zeros in sparse_state.
@@ -246,7 +247,7 @@ class TestEncodeBattleState(unittest.TestCase):
         self.assertAlmostEqual(float(v_alt[psn_idx]), 1.0)  # tox -> PSN
 
         # Opponent active status: SLP
-        opp_status_start = GLOBAL_FEATURE_DIM + ACTIVE_FEATURE_DIM + 2
+        opp_status_start = GLOBAL_FEATURE_DIM + ACTIVE_FEATURE_DIM + MY_ACTIVE_MATCHUP_DIM + 2
         slp_idx = opp_status_start + STATUS_ORDER.index("SLP")
         self.assertAlmostEqual(float(v_base[slp_idx]), 1.0)
 
@@ -260,13 +261,15 @@ class TestEncodeBattleState(unittest.TestCase):
         self.assertAlmostEqual(float(v_alt[spe_idx]), 0.0)
 
         # Opponent def boost
-        opp_boost_start = GLOBAL_FEATURE_DIM + ACTIVE_FEATURE_DIM + 2 + len(STATUS_ORDER)
+        opp_boost_start = (
+            GLOBAL_FEATURE_DIM + ACTIVE_FEATURE_DIM + MY_ACTIVE_MATCHUP_DIM + 2 + len(STATUS_ORDER)
+        )
         opp_def_idx = opp_boost_start + BOOST_ORDER.index("def")
         self.assertAlmostEqual(float(v_base[opp_def_idx]), 0.0)
         self.assertAlmostEqual(float(v_alt[opp_def_idx]), 1.0)
 
         # Move 0 type_multiplier at moves_start + 3, accuracy at moves_start + 2
-        moves_start = GLOBAL_FEATURE_DIM + 2 * ACTIVE_FEATURE_DIM
+        moves_start = GLOBAL_FEATURE_DIM + 2 * ACTIVE_FEATURE_DIM + MY_ACTIVE_MATCHUP_DIM
         self.assertAlmostEqual(float(v_base[moves_start + 2]), 1.0)
         self.assertAlmostEqual(float(v_base[moves_start + 3]), 0.5 / 4.0)
         self.assertAlmostEqual(float(v_alt[moves_start + 3]), 1.0)
@@ -308,7 +311,49 @@ class TestEncodeBattleState(unittest.TestCase):
         self.assertTrue(bool(np.all((vec >= 0.0) & (vec <= 1.0))))
 
         # Thunderbolt (Electric) vs Gyarados (Water/Flying) -> 4x -> 1.0
-        moves_start = GLOBAL_FEATURE_DIM + 2 * ACTIVE_FEATURE_DIM
+        moves_start = GLOBAL_FEATURE_DIM + 2 * ACTIVE_FEATURE_DIM + MY_ACTIVE_MATCHUP_DIM
         self.assertAlmostEqual(float(vec[moves_start]), 1.0)
         self.assertAlmostEqual(float(vec[moves_start + 3]), 1.0)
         self.assertAlmostEqual(float(vec[moves_start + 4]), 1.0)  # STAB
+
+    def test_tactical_move_flags_produce_distinct_feature_vectors(self) -> None:
+        def _vec_for_move(move_id: str) -> np.ndarray:
+            battle = Battle(
+                f"battle-gen1randombattle-{move_id}",
+                "player1",
+                logging.getLogger("test_features"),
+                gen=1,
+            )
+            my_active = Pokemon(gen=1, species="mew")
+            my_active._moves[move_id] = Move(move_id, gen=1)
+            my_active.set_hp("100/100")
+            my_active._active = True
+
+            opp_active = Pokemon(gen=1, species="snorlax")
+            opp_active.set_hp("100/100")
+            opp_active._active = True
+
+            battle._team = {"p1: Mew": my_active}
+            battle._available_moves = list(my_active.moves.values())
+            battle._available_switches = []
+            battle._opponent_team = {"p2: Snorlax": opp_active}
+            return encode_battle_state(extract_battle_state(battle))
+
+        moves_start = GLOBAL_FEATURE_DIM + 2 * ACTIVE_FEATURE_DIM + MY_ACTIVE_MATCHUP_DIM
+        v_sleep = _vec_for_move("sleeppowder")
+        v_rest = _vec_for_move("rest")
+        v_twave = _vec_for_move("thunderwave")
+        v_toxic = _vec_for_move("toxic")
+        v_sd = _vec_for_move("swordsdance")
+        v_qa = _vec_for_move("quickattack")
+
+        # Distinct feature vectors across all tactical move categories
+        self.assertEqual(float(v_sleep[moves_start + 8]), 1.0)
+        self.assertEqual(float(v_rest[moves_start + 8]), 0.0)
+        self.assertEqual(float(v_rest[moves_start + 11]), 1.0)
+        self.assertEqual(float(v_twave[moves_start + 9]), 1.0)
+        self.assertEqual(float(v_toxic[moves_start + 10]), 1.0)
+        self.assertEqual(float(v_sd[moves_start + 12]), 1.0)
+        self.assertEqual(float(v_qa[moves_start + 13]), 1.0)
+        self.assertGreater(float(v_qa[moves_start + 14]), 0.0)
+        self.assertEqual(float(v_sd[moves_start + 14]), 0.0)
