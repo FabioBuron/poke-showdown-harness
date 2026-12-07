@@ -6,17 +6,42 @@ import argparse
 import asyncio
 import logging
 import os
+import uuid
+from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
-from poke_env import LocalhostServerConfiguration, ServerConfiguration
+from poke_env import (
+    AccountConfiguration,
+    LocalhostServerConfiguration,
+    ServerConfiguration,
+)
 from poke_env.player import Player, RandomPlayer, SimpleHeuristicsPlayer
 
 from poke_harness.agents.llm_agent import LLMHarnessPlayer
+from poke_harness.agents.nn_agent import NNHarnessPlayer
 from poke_harness.core.harness import HarnessPlayer, RandomHarnessPlayer
 from poke_harness.core.storage import MetricsStore
 
 DEFAULT_BATTLE_FORMAT = "gen1randombattle"
+
+
+def _extract_nn_checkpoint_path(spec: str) -> str:
+    """Extract and validate a checkpoint path from an ``nn:<path>`` specifier."""
+    ckpt_path = spec.removeprefix("nn:").strip()
+    if not ckpt_path:
+        raise ValueError(
+            f"Invalid neural network specifier '{spec}': expected 'nn:<path>'."
+        )
+    return ckpt_path
+
+
+def canonical_opponent_name(name: str) -> str:
+    """Return the canonical leaderboard opponent name for a CLI opponent specifier."""
+    if name.startswith("nn:"):
+        ckpt_path = _extract_nn_checkpoint_path(name)
+        return f"nn:{Path(ckpt_path).name}"
+    return name
 
 
 def build_opponent(
@@ -24,21 +49,31 @@ def build_opponent(
     *,
     battle_format: str,
     server_configuration: ServerConfiguration,
+    **kwargs: Any,
 ) -> Player:
     """Instantiate an opponent Player from a CLI identifier."""
     if name == "heuristic":
         return SimpleHeuristicsPlayer(
             battle_format=battle_format,
             server_configuration=server_configuration,
+            **kwargs,
         )
     if name == "random":
         return RandomPlayer(
             battle_format=battle_format,
             server_configuration=server_configuration,
+            **kwargs,
         )
     if name.startswith("nn:"):
-        raise NotImplementedError(
-            "Neural network opponents ('nn:<path>') will be supported in Phase 3."
+        ckpt_path = _extract_nn_checkpoint_path(name)
+        return NNHarnessPlayer(
+            agent_name=canonical_opponent_name(name),
+            metrics_store=None,
+            checkpoint_path=ckpt_path,
+            deterministic=True,
+            battle_format=battle_format,
+            server_configuration=server_configuration,
+            **kwargs,
         )
     raise ValueError(
         f"Unsupported opponent '{name}'. Supported options: 'heuristic', 'random', 'nn:<path>'."
@@ -53,6 +88,7 @@ def build_agent(
     opponent_name: str,
     battle_format: str,
     server_configuration: ServerConfiguration,
+    **kwargs: Any,
 ) -> HarnessPlayer:
     """Instantiate a HarnessPlayer from a model string."""
     if model == "random":
@@ -62,6 +98,19 @@ def build_agent(
             opponent_name=opponent_name,
             battle_format=battle_format,
             server_configuration=server_configuration,
+            **kwargs,
+        )
+    if model.startswith("nn:"):
+        ckpt_path = _extract_nn_checkpoint_path(model)
+        return NNHarnessPlayer(
+            agent_name=agent_name,
+            metrics_store=metrics_store,
+            checkpoint_path=ckpt_path,
+            deterministic=True,
+            opponent_name=opponent_name,
+            battle_format=battle_format,
+            server_configuration=server_configuration,
+            **kwargs,
         )
     return LLMHarnessPlayer(
         agent_name=agent_name,
@@ -70,6 +119,7 @@ def build_agent(
         opponent_name=opponent_name,
         battle_format=battle_format,
         server_configuration=server_configuration,
+        **kwargs,
     )
 
 
@@ -138,18 +188,24 @@ async def run_benchmark(
     )
 
     with MetricsStore(db_path) as store:
+        opponent_label = canonical_opponent_name(opponent_name)
+        tag = uuid.uuid4().hex[:8]
+        agent_account = AccountConfiguration(f"Ag{tag}", None)
+        opp_account = AccountConfiguration(f"Op{tag}", None)
         opponent = build_opponent(
             opponent_name,
             battle_format=battle_format,
             server_configuration=server_config,
+            account_configuration=opp_account,
         )
         agent = build_agent(
             model,
             agent_name=agent_name,
             metrics_store=store,
-            opponent_name=opponent_name,
+            opponent_name=opponent_label,
             battle_format=battle_format,
             server_configuration=server_config,
+            account_configuration=agent_account,
         )
         try:
             await agent.battle_against(opponent, n_battles=games)
@@ -158,7 +214,7 @@ async def run_benchmark(
             if callable(close_fn):
                 close_fn()
 
-        return store.get_leaderboard(opponent_name=opponent_name)
+        return store.get_leaderboard(opponent_name=opponent_label)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -170,7 +226,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--model",
         type=str,
         default=None,
-        help="PydanticAI model string (e.g. 'google-gla:gemini-2.5-flash') or 'random'.",
+        help="PydanticAI model string (e.g. 'google-gla:gemini-2.5-flash'), 'random', or 'nn:<path>'.",
     )
     parser.add_argument(
         "--agent-name",
@@ -224,8 +280,13 @@ def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
 
     if args.leaderboard_only:
+        leaderboard_opponent = (
+            canonical_opponent_name(args.opponent)
+            if args.opponent is not None
+            else None
+        )
         with MetricsStore(args.db) as store:
-            rows = store.get_leaderboard(opponent_name=args.opponent)
+            rows = store.get_leaderboard(opponent_name=leaderboard_opponent)
         print(format_leaderboard_table(rows))
         return
 

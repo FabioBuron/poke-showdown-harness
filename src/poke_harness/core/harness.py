@@ -43,7 +43,7 @@ class HarnessPlayer(Player):
     def __init__(
         self,
         agent_name: str,
-        metrics_store: MetricsStore,
+        metrics_store: MetricsStore | None = None,
         opponent_name: str | None = None,
         **kwargs: Any,
     ) -> None:
@@ -104,17 +104,18 @@ class HarnessPlayer(Player):
             battle, decision, legal_ids
         )
 
-        self.metrics_store.log_turn(
-            battle_id=battle.battle_tag,
-            turn_number=int(battle.turn),
-            agent_name=self.agent_name,
-            chosen_action=chosen_action,
-            latency_ms=latency_ms,
-            retries=decision.retries,
-            used_fallback=used_fallback,
-            input_tokens=decision.input_tokens,
-            output_tokens=decision.output_tokens,
-        )
+        if self.metrics_store is not None:
+            self.metrics_store.log_turn(
+                battle_id=battle.battle_tag,
+                turn_number=int(battle.turn),
+                agent_name=self.agent_name,
+                chosen_action=chosen_action,
+                latency_ms=latency_ms,
+                retries=decision.retries,
+                used_fallback=used_fallback,
+                input_tokens=decision.input_tokens,
+                output_tokens=decision.output_tokens,
+            )
         return order
 
     def _battle_finished_callback(self, battle: AbstractBattle) -> None:
@@ -134,17 +135,18 @@ class HarnessPlayer(Player):
         started_at = self._battle_started_at.pop(battle.battle_tag, finished_at)
         opponent_name = self.opponent_name or battle.opponent_username or "unknown"
 
-        self.metrics_store.log_battle(
-            battle_id=battle.battle_tag,
-            agent_name=self.agent_name,
-            opponent_name=opponent_name,
-            won=bool(battle.won),
-            total_turns=int(battle.turn),
-            my_remaining_pokemon=my_remaining_pokemon,
-            opponent_remaining_pokemon=opponent_remaining_pokemon,
-            started_at=started_at,
-            finished_at=finished_at,
-        )
+        if self.metrics_store is not None:
+            self.metrics_store.log_battle(
+                battle_id=battle.battle_tag,
+                agent_name=self.agent_name,
+                opponent_name=opponent_name,
+                won=bool(battle.won),
+                total_turns=int(battle.turn),
+                my_remaining_pokemon=my_remaining_pokemon,
+                opponent_remaining_pokemon=opponent_remaining_pokemon,
+                started_at=started_at,
+                finished_at=finished_at,
+            )
 
 
 class RandomHarnessPlayer(HarnessPlayer):
