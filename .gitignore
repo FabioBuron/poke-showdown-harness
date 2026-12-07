@@ -26,5 +26,8 @@ data/*.duckdb*
 data/*
 !data/.gitkeep
 
+# Trained model checkpoints
+models/*.pt
+
 # OS
 .DS_Store
