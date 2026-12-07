@@ -1,0 +1,253 @@
+from __future__ import annotations
+
+import asyncio
+import unittest
+from types import SimpleNamespace
+from typing import Any
+
+from poke_env.battle import Move, Pokemon
+from poke_env.player.battle_order import BattleOrder
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    RetryPromptPart,
+    ToolCallPart,
+    ToolReturnPart,
+)
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+from poke_harness.agents.llm_agent import LLMHarnessPlayer
+from poke_harness.core.actions import get_legal_action_ids
+from poke_harness.core.storage import MetricsStore
+
+
+def _make_pokemon(
+    species: str,
+    *,
+    move_ids: list[str] | None = None,
+    hp: str = "100/100",
+    active: bool = False,
+) -> Pokemon:
+    pokemon = Pokemon(gen=1, species=species)
+    for move_id in move_ids or []:
+        pokemon._moves[move_id] = Move(move_id, gen=1)
+    pokemon.set_hp(hp)
+    pokemon._active = active
+    return pokemon
+
+
+def _make_battle(
+    *,
+    battle_tag: str = "battle-gen1randombattle-llm-1",
+    turn: int = 1,
+) -> Any:
+    pikachu = _make_pokemon(
+        "pikachu",
+        move_ids=["thunderbolt", "thunderwave"],
+        hp="80/100",
+        active=True,
+    )
+    snorlax = _make_pokemon("snorlax", move_ids=["bodyslam"], hp="100/100")
+    opp_active = _make_pokemon("gyarados", hp="50/100", active=True)
+
+    moves = [
+        Move("thunderbolt", gen=1),
+        Move("thunderwave", gen=1),
+    ]
+    switches = [snorlax]
+
+    return SimpleNamespace(
+        battle_tag=battle_tag,
+        turn=turn,
+        active_pokemon=pikachu,
+        opponent_active_pokemon=opp_active,
+        available_moves=moves,
+        available_switches=switches,
+        team={
+            "p1: Pikachu": pikachu,
+            "p1: Snorlax": snorlax,
+        },
+        opponent_team={
+            "p2: Gyarados": opp_active,
+        },
+        force_switch=False,
+        won=None,
+        opponent_username="opponent-bot",
+        max_team_size=6,
+    )
+
+
+def _tool_response(info: AgentInfo, action_id: str, reasoning: str) -> ModelResponse:
+    tool_name = info.output_tools[0].name
+    return ModelResponse(
+        parts=[
+            ToolCallPart(
+                tool_name=tool_name,
+                args={"reasoning": reasoning, "action_id": action_id},
+            )
+        ]
+    )
+
+
+class TestLLMHarnessPlayer(unittest.TestCase):
+    def setUp(self) -> None:
+        self.store = MetricsStore(":memory:")
+
+    def tearDown(self) -> None:
+        self.store.close()
+
+    def _fetch_turns(self) -> list[tuple[Any, ...]]:
+        return self.store._require_conn().execute(
+            """
+            SELECT chosen_action, retries, used_fallback, input_tokens, output_tokens
+            FROM turns
+            ORDER BY turn_number ASC
+            """
+        ).fetchall()
+
+    def test_legal_action_on_first_attempt(self) -> None:
+        def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return _tool_response(info, "move:thunderbolt", "Super effective STAB.")
+
+        player = LLMHarnessPlayer(
+            agent_name="llm-test",
+            metrics_store=self.store,
+            model_name=FunctionModel(fn),
+            retries=1,
+            start_listening=False,
+        )
+        battle = _make_battle(turn=1)
+        order = player.choose_move(battle)
+
+        self.assertIsInstance(order, BattleOrder)
+        self.assertIs(order.order, battle.available_moves[0])
+
+        rows = self._fetch_turns()
+        self.assertEqual(len(rows), 1)
+        chosen_action, retries, used_fallback, input_tokens, output_tokens = rows[0]
+        self.assertEqual(chosen_action, "move:thunderbolt")
+        self.assertEqual(retries, 0)
+        self.assertFalse(used_fallback)
+        self.assertGreater(input_tokens, 0)
+        self.assertGreater(output_tokens, 0)
+
+    def test_illegal_then_legal_triggers_output_validator_retry(self) -> None:
+        attempts = 0
+        retry_messages: list[str] = []
+
+        def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                return _tool_response(info, "move:hyperbeam", "Try an illegal move.")
+
+            for msg in messages:
+                if isinstance(msg, ModelRequest):
+                    for part in msg.parts:
+                        if isinstance(part, (RetryPromptPart, ToolReturnPart)):
+                            retry_messages.append(str(part.content))
+            return _tool_response(info, "switch:snorlax", "Switch to Snorlax safely.")
+
+        player = LLMHarnessPlayer(
+            agent_name="llm-test",
+            metrics_store=self.store,
+            model_name=FunctionModel(fn),
+            retries=2,
+            start_listening=False,
+        )
+        battle = _make_battle(turn=2)
+        legal_ids = get_legal_action_ids(battle)
+        order = player.choose_move(battle)
+
+        self.assertIsInstance(order, BattleOrder)
+        self.assertEqual(attempts, 2)
+        self.assertTrue(retry_messages)
+        for legal_id in legal_ids:
+            self.assertIn(legal_id, retry_messages[-1])
+
+        rows = self._fetch_turns()
+        self.assertEqual(len(rows), 1)
+        chosen_action, retries, used_fallback, _, _ = rows[0]
+        self.assertEqual(chosen_action, "switch:snorlax")
+        self.assertEqual(retries, 1)
+        self.assertFalse(used_fallback)
+
+    def test_always_illegal_exhausts_retries_and_falls_back(self) -> None:
+        def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return _tool_response(info, "move:splash", "Always illegal.")
+
+        player = LLMHarnessPlayer(
+            agent_name="llm-test",
+            metrics_store=self.store,
+            model_name=FunctionModel(fn),
+            retries=2,
+            start_listening=False,
+        )
+        battle = _make_battle(turn=3)
+        legal_ids = get_legal_action_ids(battle)
+        order = player.choose_move(battle)
+
+        self.assertIsInstance(order, BattleOrder)
+        rows = self._fetch_turns()
+        self.assertEqual(len(rows), 1)
+        chosen_action, retries, used_fallback, _, _ = rows[0]
+        self.assertIn(chosen_action, legal_ids)
+        self.assertEqual(retries, 2)
+        self.assertTrue(used_fallback)
+
+    def test_api_exception_falls_back_gracefully(self) -> None:
+        def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise RuntimeError("Simulated API outage")
+
+        player = LLMHarnessPlayer(
+            agent_name="llm-test",
+            metrics_store=self.store,
+            model_name=FunctionModel(fn),
+            retries=1,
+            start_listening=False,
+        )
+        battle = _make_battle(turn=4)
+        legal_ids = get_legal_action_ids(battle)
+        order = player.choose_move(battle)
+
+        self.assertIsInstance(order, BattleOrder)
+        rows = self._fetch_turns()
+        self.assertEqual(len(rows), 1)
+        chosen_action, retries, used_fallback, input_tokens, output_tokens = rows[0]
+        self.assertIn(chosen_action, legal_ids)
+        self.assertEqual(retries, 1)
+        self.assertTrue(used_fallback)
+        self.assertEqual(input_tokens, 0)
+        self.assertEqual(output_tokens, 0)
+
+    def test_choose_move_inside_active_asyncio_event_loop(self) -> None:
+        def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return _tool_response(info, "move:thunderwave", "Paralyze the foe.")
+
+        player = LLMHarnessPlayer(
+            agent_name="llm-test",
+            metrics_store=self.store,
+            model_name=FunctionModel(fn),
+            retries=1,
+            start_listening=False,
+        )
+
+        async def _run_turns() -> list[BattleOrder]:
+            orders = []
+            for turn in (1, 2, 3):
+                battle = _make_battle(turn=turn)
+                orders.append(player.choose_move(battle))
+            return orders
+
+        orders = asyncio.run(_run_turns())
+        self.assertEqual(len(orders), 3)
+        for order in orders:
+            self.assertIsInstance(order, BattleOrder)
+
+        rows = self._fetch_turns()
+        self.assertEqual(len(rows), 3)
+        for chosen_action, retries, used_fallback, _, _ in rows:
+            self.assertEqual(chosen_action, "move:thunderwave")
+            self.assertEqual(retries, 0)
+            self.assertFalse(used_fallback)

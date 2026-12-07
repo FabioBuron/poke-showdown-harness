@@ -11,6 +11,8 @@ dependencies = [
     "duckdb>=2.0.1",
     "poke-env>=0.17.0",
     "pydantic>=2.14.4",
+    "pydantic-ai>=2.79.0",
+    "python-dotenv>=1.2.4",
 ]
 
 [build-system]

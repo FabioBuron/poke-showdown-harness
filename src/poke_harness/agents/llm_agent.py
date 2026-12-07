@@ -1,0 +1,131 @@
+"""PydanticAI-backed LLMHarnessPlayer for competitive Gen 1 Pokémon battles."""
+
+from __future__ import annotations
+
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import Any
+
+from pydantic import BaseModel, Field
+from pydantic_ai import Agent, ModelRetry, RunContext, UnexpectedModelBehavior
+from pydantic_ai.models import Model
+
+from poke_harness.core.harness import AgentDecision, HarnessPlayer
+from poke_harness.core.state import BattleState
+from poke_harness.core.storage import MetricsStore
+
+_SYSTEM_INSTRUCTIONS = """\
+You are a competitive Gen 1 Pokémon battle agent.
+Analyze the provided BattleState JSON and select the optimal action.
+Key precomputed fields:
+- my_moves: `type_multiplier`, `is_stab`, `base_power`, `accuracy`, `category`.
+- my_active / opponent_active: `hp_fraction`, `types`, `status`, `boosts`, `base_speed`.
+- my_bench: `offensive_multiplier`, `defensive_multiplier`, `can_switch`, `fainted`.
+- `force_switch`: when true, you must switch to a healthy bench Pokémon with `can_switch=true`.
+
+Rules:
+1. Choose `action_id` strictly from the provided `legal_action_ids` list (exact string match).
+2. Provide a concise 1-sentence `reasoning` justifying your choice.
+"""
+
+
+class TurnDecision(BaseModel):
+    """Structured turn decision returned by the PydanticAI agent."""
+
+    reasoning: str = Field(description="Brief 1-sentence justification for the chosen action.")
+    action_id: str = Field(description="Exact action ID from legal_action_ids.")
+
+
+@dataclass
+class TurnDeps:
+    """Dependencies passed to each PydanticAI turn evaluation."""
+
+    legal_action_ids: list[str]
+
+
+class LLMHarnessPlayer(HarnessPlayer):
+    """HarnessPlayer that delegates action selection to a PydanticAI Agent."""
+
+    def __init__(
+        self,
+        agent_name: str,
+        metrics_store: MetricsStore,
+        model_name: str | Model = "google-gla:gemini-2.5-flash",
+        retries: int = 1,
+        **kwargs: Any,
+    ) -> None:
+        self.model_name = model_name
+        self.retries = retries
+        super().__init__(agent_name=agent_name, metrics_store=metrics_store, **kwargs)
+
+        self.agent: Agent[TurnDeps, TurnDecision] = Agent(
+            model=model_name,
+            deps_type=TurnDeps,
+            output_type=TurnDecision,
+            retries=retries,
+            instructions=_SYSTEM_INSTRUCTIONS,
+        )
+
+        @self.agent.output_validator
+        def _validate_action_id(
+            ctx: RunContext[TurnDeps],
+            output: TurnDecision,
+        ) -> TurnDecision:
+            if output.action_id not in ctx.deps.legal_action_ids:
+                raise ModelRetry(
+                    f"Invalid action_id '{output.action_id}'. "
+                    f"Choose one of the exact legal_action_ids: {ctx.deps.legal_action_ids}"
+                )
+            return output
+
+    def _run_agent_sync(self, prompt: str, deps: TurnDeps) -> Any:
+        """Run the PydanticAI agent synchronously, safe inside an active asyncio loop."""
+        try:
+            asyncio.get_running_loop()
+            loop_running = True
+        except RuntimeError:
+            loop_running = False
+
+        if not loop_running:
+            return self.agent.run_sync(prompt, deps=deps)
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            return executor.submit(self.agent.run_sync, prompt, deps=deps).result()
+
+    def select_action(
+        self,
+        state: BattleState,
+        legal_action_ids: list[str],
+        action_mask: list[bool],
+    ) -> AgentDecision:
+        if not legal_action_ids:
+            return AgentDecision(action_id=None, retries=0, used_fallback=True)
+
+        prompt = (
+            f"BattleState:\n{state.model_dump_json()}\n\n"
+            f"legal_action_ids: {legal_action_ids}"
+        )
+        deps = TurnDeps(legal_action_ids=legal_action_ids)
+
+        try:
+            result = self._run_agent_sync(prompt, deps)
+            usage = result.usage
+            input_tokens = int(usage.input_tokens or 0)
+            output_tokens = int(usage.output_tokens or 0)
+            retries = max(0, (usage.requests or 1) - 1)
+            return AgentDecision(
+                action_id=result.output.action_id,
+                retries=retries,
+                used_fallback=False,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+            )
+        except (UnexpectedModelBehavior, Exception):
+            return AgentDecision(
+                action_id="",
+                retries=self.retries,
+                used_fallback=True,
+                input_tokens=0,
+                output_tokens=0,
+            )
