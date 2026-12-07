@@ -1,0 +1,314 @@
+from __future__ import annotations
+
+import logging
+import math
+import unittest
+
+import numpy as np
+from poke_env.battle import Battle, Move, Pokemon, Status
+
+from poke_harness.core.features import (
+    ACTIVE_FEATURE_DIM,
+    BENCH_FEATURE_DIM,
+    BOOST_ORDER,
+    FEATURE_DIM,
+    GLOBAL_FEATURE_DIM,
+    MOVE_FEATURE_DIM,
+    NUM_BENCH_SLOTS,
+    NUM_MOVE_SLOTS,
+    STATUS_ORDER,
+    encode_battle_state,
+)
+from poke_harness.core.state import (
+    ActivePokemonState,
+    BattleState,
+    BenchPokemonState,
+    MoveInfo,
+    extract_battle_state,
+)
+
+
+def _make_active(
+    species: str = "alakazam",
+    *,
+    hp_fraction: float = 1.0,
+    status: str | None = None,
+    boosts: dict[str, int] | None = None,
+    base_speed: int = 120,
+) -> ActivePokemonState:
+    return ActivePokemonState(
+        species=species,
+        hp_fraction=hp_fraction,
+        types=["psychic"],
+        status=status,
+        boosts=boosts if boosts is not None else {},
+        base_speed=base_speed,
+    )
+
+
+def _make_move(
+    move_id: str = "psychic",
+    *,
+    category: str = "special",
+    base_power: int = 90,
+    accuracy: float = 1.0,
+    type_multiplier: float = 1.0,
+    is_stab: bool = True,
+) -> MoveInfo:
+    return MoveInfo(
+        id=move_id,
+        type="psychic",
+        category=category,  # type: ignore[arg-type]
+        base_power=base_power,
+        accuracy=accuracy,
+        type_multiplier=type_multiplier,
+        is_stab=is_stab,
+    )
+
+
+def _make_bench(
+    species: str = "snorlax",
+    *,
+    hp_fraction: float = 1.0,
+    fainted: bool = False,
+    offensive_multiplier: float = 1.0,
+    defensive_multiplier: float = 1.0,
+    can_switch: bool = True,
+) -> BenchPokemonState:
+    return BenchPokemonState(
+        species=species,
+        hp_fraction=hp_fraction,
+        types=["normal"],
+        status=None,
+        fainted=fainted,
+        offensive_multiplier=offensive_multiplier,
+        defensive_multiplier=defensive_multiplier,
+        can_switch=can_switch,
+    )
+
+
+class TestEncodeBattleState(unittest.TestCase):
+    def test_dtype_and_shape(self) -> None:
+        self.assertEqual(FEATURE_DIM, 85)
+        state = BattleState(
+            turn=1,
+            my_active=_make_active(),
+            my_moves=[_make_move()],
+            my_bench=[_make_bench()],
+            opponent_active=_make_active("gyarados", base_speed=81),
+            opponent_remaining_pokemon=6,
+            force_switch=False,
+        )
+        vec = encode_battle_state(state)
+        self.assertIsInstance(vec, np.ndarray)
+        self.assertEqual(vec.dtype, np.float32)
+        self.assertEqual(vec.shape, (FEATURE_DIM,))
+
+    def test_padding_for_moves_and_bench_is_exact_zero(self) -> None:
+        full_state = BattleState(
+            turn=5,
+            my_active=_make_active(),
+            my_moves=[_make_move(f"move{i}") for i in range(NUM_MOVE_SLOTS)],
+            my_bench=[_make_bench(f"bench{i}") for i in range(NUM_BENCH_SLOTS)],
+            opponent_active=_make_active("gyarados", base_speed=81),
+            opponent_remaining_pokemon=6,
+            force_switch=False,
+        )
+        sparse_state = BattleState(
+            turn=5,
+            my_active=_make_active(),
+            my_moves=[_make_move("move0")],
+            my_bench=[],
+            opponent_active=_make_active("gyarados", base_speed=81),
+            opponent_remaining_pokemon=6,
+            force_switch=False,
+        )
+
+        full_vec = encode_battle_state(full_state)
+        sparse_vec = encode_battle_state(sparse_state)
+
+        self.assertEqual(full_vec.shape, (FEATURE_DIM,))
+        self.assertEqual(sparse_vec.shape, (FEATURE_DIM,))
+
+        moves_start = GLOBAL_FEATURE_DIM + 2 * ACTIVE_FEATURE_DIM
+        bench_start = moves_start + NUM_MOVE_SLOTS * MOVE_FEATURE_DIM
+
+        # Move slots 1..3 must be exact zeros in sparse_state.
+        padded_moves = sparse_vec[moves_start + MOVE_FEATURE_DIM : bench_start]
+        self.assertTrue(np.all(padded_moves == 0.0))
+
+        # All 5 bench slots must be exact zeros in sparse_state.
+        padded_bench = sparse_vec[bench_start:]
+        self.assertTrue(np.all(padded_bench == 0.0))
+
+    def test_extreme_and_non_finite_values_stay_finite_and_in_unit_interval(self) -> None:
+        nan_val = float("nan")
+        inf_val = float("inf")
+        ninf_val = float("-inf")
+
+        state = BattleState.model_construct(
+            turn=250,
+            my_active=ActivePokemonState.model_construct(
+                species="mewtwo",
+                hp_fraction=nan_val,
+                types=["psychic"],
+                status="TOX",
+                boosts={"atk": -6, "def": 6, "spa": -12, "spd": 12, "spe": 0},
+                base_speed=255,
+            ),
+            my_moves=[
+                MoveInfo.model_construct(
+                    id="hyperbeam",
+                    type="normal",
+                    category="physical",
+                    base_power=250,
+                    accuracy=inf_val,
+                    type_multiplier=8.0,
+                    is_stab=True,
+                ),
+                MoveInfo.model_construct(
+                    id="broken",
+                    type="normal",
+                    category="status",
+                    base_power=-50,
+                    accuracy=ninf_val,
+                    type_multiplier=nan_val,
+                    is_stab=False,
+                ),
+            ],
+            my_bench=[
+                BenchPokemonState.model_construct(
+                    species="chansey",
+                    hp_fraction=1.5,
+                    types=["normal"],
+                    status=None,
+                    fainted=False,
+                    offensive_multiplier=inf_val,
+                    defensive_multiplier=nan_val,
+                    can_switch=True,
+                )
+            ],
+            opponent_active=ActivePokemonState.model_construct(
+                species="snorlax",
+                hp_fraction=-0.5,
+                types=["normal"],
+                status=None,
+                boosts={},
+                base_speed=30,
+            ),
+            opponent_remaining_pokemon=10,
+            force_switch=True,
+        )
+
+        vec = encode_battle_state(state)
+        self.assertEqual(vec.dtype, np.float32)
+        self.assertEqual(vec.shape, (FEATURE_DIM,))
+        self.assertTrue(bool(np.all(np.isfinite(vec))))
+        self.assertTrue(bool(np.all((vec >= 0.0) & (vec <= 1.0))))
+        self.assertFalse(math.isnan(float(vec[0])))
+
+    def test_expected_feature_positions_for_status_force_switch_boosts_and_multiplier(
+        self,
+    ) -> None:
+        base_state = BattleState(
+            turn=20,
+            my_active=_make_active(status="par", boosts={"atk": 0, "spe": 0}),
+            my_moves=[_make_move(type_multiplier=0.5, accuracy=100.0)],
+            my_bench=[],
+            opponent_active=_make_active("golem", status="slp", boosts={"def": -6}),
+            opponent_remaining_pokemon=4,
+            force_switch=False,
+        )
+        alt_state = BattleState(
+            turn=20,
+            my_active=_make_active(status="tox", boosts={"atk": 6, "spe": -6}),
+            my_moves=[_make_move(type_multiplier=4.0, accuracy=100.0)],
+            my_bench=[],
+            opponent_active=_make_active("golem", status="slp", boosts={"def": 6}),
+            opponent_remaining_pokemon=4,
+            force_switch=True,
+        )
+
+        v_base = encode_battle_state(base_state)
+        v_alt = encode_battle_state(alt_state)
+
+        # Global: force_switch at index 0
+        self.assertAlmostEqual(float(v_base[0]), 0.0)
+        self.assertAlmostEqual(float(v_alt[0]), 1.0)
+
+        # My active status: starts at GLOBAL_FEATURE_DIM + 2
+        my_status_start = GLOBAL_FEATURE_DIM + 2
+        par_idx = my_status_start + STATUS_ORDER.index("PAR")
+        psn_idx = my_status_start + STATUS_ORDER.index("PSN")
+        self.assertAlmostEqual(float(v_base[par_idx]), 1.0)
+        self.assertAlmostEqual(float(v_base[psn_idx]), 0.0)
+        self.assertAlmostEqual(float(v_alt[par_idx]), 0.0)
+        self.assertAlmostEqual(float(v_alt[psn_idx]), 1.0)  # tox -> PSN
+
+        # Opponent active status: SLP
+        opp_status_start = GLOBAL_FEATURE_DIM + ACTIVE_FEATURE_DIM + 2
+        slp_idx = opp_status_start + STATUS_ORDER.index("SLP")
+        self.assertAlmostEqual(float(v_base[slp_idx]), 1.0)
+
+        # My active boosts: starts at GLOBAL_FEATURE_DIM + 7
+        my_boost_start = GLOBAL_FEATURE_DIM + 2 + len(STATUS_ORDER)
+        atk_idx = my_boost_start + BOOST_ORDER.index("atk")
+        spe_idx = my_boost_start + BOOST_ORDER.index("spe")
+        self.assertAlmostEqual(float(v_base[atk_idx]), 0.5)
+        self.assertAlmostEqual(float(v_base[spe_idx]), 0.5)
+        self.assertAlmostEqual(float(v_alt[atk_idx]), 1.0)
+        self.assertAlmostEqual(float(v_alt[spe_idx]), 0.0)
+
+        # Opponent def boost
+        opp_boost_start = GLOBAL_FEATURE_DIM + ACTIVE_FEATURE_DIM + 2 + len(STATUS_ORDER)
+        opp_def_idx = opp_boost_start + BOOST_ORDER.index("def")
+        self.assertAlmostEqual(float(v_base[opp_def_idx]), 0.0)
+        self.assertAlmostEqual(float(v_alt[opp_def_idx]), 1.0)
+
+        # Move 0 type_multiplier at moves_start + 3, accuracy at moves_start + 2
+        moves_start = GLOBAL_FEATURE_DIM + 2 * ACTIVE_FEATURE_DIM
+        self.assertAlmostEqual(float(v_base[moves_start + 2]), 1.0)
+        self.assertAlmostEqual(float(v_base[moves_start + 3]), 0.5 / 4.0)
+        self.assertAlmostEqual(float(v_alt[moves_start + 3]), 1.0)
+
+    def test_integration_with_extract_battle_state(self) -> None:
+        battle = Battle(
+            "battle-gen1randombattle-42",
+            "player1",
+            logging.getLogger("test_features"),
+            gen=1,
+        )
+        my_active = Pokemon(gen=1, species="jolteon")
+        for move_id in ("thunderbolt", "thunderwave"):
+            my_active._moves[move_id] = Move(move_id, gen=1)
+        my_active.set_hp("100/100")
+        my_active._active = True
+
+        bench_mon = Pokemon(gen=1, species="snorlax")
+        bench_mon._moves["bodyslam"] = Move("bodyslam", gen=1)
+        bench_mon.set_hp("80/100")
+        bench_mon._status = Status.PAR
+
+        opp_active = Pokemon(gen=1, species="gyarados")
+        opp_active.set_hp("50/100")
+        opp_active._active = True
+
+        battle._turn = 3
+        battle._team = {"p1: Jolteon": my_active, "p1: Snorlax": bench_mon}
+        battle._available_moves = list(my_active.moves.values())
+        battle._available_switches = [bench_mon]
+        battle._opponent_team = {"p2: Gyarados": opp_active}
+
+        state = extract_battle_state(battle)
+        vec = encode_battle_state(state)
+
+        self.assertEqual(vec.dtype, np.float32)
+        self.assertEqual(vec.shape, (FEATURE_DIM,))
+        self.assertTrue(bool(np.all(np.isfinite(vec))))
+        self.assertTrue(bool(np.all((vec >= 0.0) & (vec <= 1.0))))
+
+        # Thunderbolt (Electric) vs Gyarados (Water/Flying) -> 4x -> 1.0
+        moves_start = GLOBAL_FEATURE_DIM + 2 * ACTIVE_FEATURE_DIM
+        self.assertAlmostEqual(float(vec[moves_start]), 1.0)
+        self.assertAlmostEqual(float(vec[moves_start + 3]), 1.0)
+        self.assertAlmostEqual(float(vec[moves_start + 4]), 1.0)  # STAB
