@@ -1,12 +1,20 @@
 from __future__ import annotations
 
+import importlib.util
+import io
 import math
+import sys
+import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import torch
 
-from poke_harness.agents.nn_model import ActorCriticNet
+from poke_harness.agents.nn_model import ActorCriticNet, save_checkpoint
 from poke_harness.core.actions import ACTION_SPACE_SIZE
 from poke_harness.core.features import FEATURE_DIM
 from poke_harness.core.state import (
@@ -326,6 +334,121 @@ class PPOTrainerTests(unittest.TestCase):
                 "total_loss": 0.0,
             },
         )
+
+
+def _load_train_ppo_module():
+    script_path = Path(__file__).resolve().parent.parent / "scripts" / "train_ppo.py"
+    spec = importlib.util.spec_from_file_location("train_ppo_script", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["train_ppo_script"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+class TrainPPOScriptTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.train_ppo = _load_train_ppo_module()
+
+    def test_build_unique_accounts_distinct_and_valid_length(self) -> None:
+        tr1, op1 = self.train_ppo.build_unique_accounts()
+        tr2, op2 = self.train_ppo.build_unique_accounts()
+
+        names = [tr1.username, op1.username, tr2.username, op2.username]
+        for name in names:
+            self.assertLessEqual(len(name), 18)
+            self.assertGreater(len(name), 0)
+        self.assertEqual(len(set(names)), 4)
+
+    def test_build_or_load_model_resumes_architecture_and_weights(self) -> None:
+        torch.manual_seed(7)
+        original = ActorCriticNet(hidden_sizes=(64, 32))
+        x = torch.randn(4, FEATURE_DIM)
+        original.eval()
+        with torch.no_grad():
+            orig_logits, orig_values = original(x)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ckpt_path = Path(tmpdir) / "resume.pt"
+            save_checkpoint(ckpt_path, original)
+
+            with redirect_stdout(io.StringIO()):
+                loaded = self.train_ppo.build_or_load_model(
+                    hidden_sizes=(128, 128),
+                    init_from=ckpt_path,
+                    device="cpu",
+                )
+
+            self.assertTrue(loaded.training)
+            self.assertEqual(loaded.hidden_sizes, (64, 32))
+            loaded.eval()
+            with torch.no_grad():
+                loaded_logits, loaded_values = loaded(x)
+
+            self.assertTrue(torch.allclose(orig_logits, loaded_logits))
+            self.assertTrue(torch.allclose(orig_values, loaded_values))
+
+    def test_parse_args_init_from_and_save_every(self) -> None:
+        args = self.train_ppo.parse_args(
+            ["--init-from", "models/base.pt", "--save-every", "25"]
+        )
+        self.assertEqual(args.init_from, "models/base.pt")
+        self.assertEqual(args.save_every, 25)
+
+        args_zero = self.train_ppo.parse_args(["--save-every", "0"])
+        self.assertEqual(args_zero.save_every, 0)
+
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.train_ppo.parse_args(["--save-every", "-1"])
+
+    def test_rolling_window_50_and_periodic_save_every(self) -> None:
+        from poke_env import AccountConfiguration, LocalhostServerConfiguration
+
+        model = ActorCriticNet(hidden_sizes=(32,))
+        trainer = PPOTrainer(model, device="cpu")
+        buf = RolloutBuffer()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            save_path = Path(tmpdir) / "periodic.pt"
+            player = self.train_ppo.PPOTrainingPlayer(
+                trainer=trainer,
+                buffer=buf,
+                rollout_steps=512,
+                total_episodes=60,
+                log_interval=60,
+                save_path=save_path,
+                save_every=25,
+                battle_format="gen1randombattle",
+                server_configuration=LocalhostServerConfiguration,
+                account_configuration=AccountConfiguration("TestTr1", None),
+                start_listening=False,
+            )
+            self.assertEqual(player._recent_wins.maxlen, 50)
+
+            stdout = io.StringIO()
+            with (
+                patch("poke_env.player.Player._battle_finished_callback", return_value=None),
+                redirect_stdout(stdout),
+            ):
+                for ep in range(1, 56):
+                    # First 10 episodes are losses, next 45 are wins.
+                    won = ep > 10
+                    battle = SimpleNamespace(battle_tag=f"b-{ep}", won=won)
+                    player._battle_finished_callback(battle)
+                    if ep == 24:
+                        self.assertFalse(save_path.exists())
+                    elif ep == 25:
+                        self.assertTrue(save_path.exists())
+
+            self.assertEqual(player.episodes_finished, 55)
+            self.assertEqual(player.total_wins, 45)
+            # Last 50 episodes: eps 6..55 -> 5 losses (6..10), 45 wins (11..55) -> 45/50 = 90.0%.
+            self.assertEqual(len(player._recent_wins), 50)
+            self.assertEqual(sum(player._recent_wins), 45)
+            output = stdout.getvalue()
+            self.assertIn("Episode 25/60 | recent_wr=60.0% | total_wr=60.0%", output)
+            self.assertIn("Episode 50/60 | recent_wr=80.0% | total_wr=80.0%", output)
 
 
 if __name__ == "__main__":

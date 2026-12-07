@@ -5,18 +5,20 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+import uuid
 from collections import deque
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
 from dotenv import load_dotenv
-from poke_env import LocalhostServerConfiguration, ServerConfiguration
+from poke_env import AccountConfiguration, LocalhostServerConfiguration, ServerConfiguration
 from poke_env.battle import AbstractBattle, Pokemon
 from poke_env.player import Player, RandomPlayer, SimpleHeuristicsPlayer
 from poke_env.player.battle_order import BattleOrder
 
-from poke_harness.agents.nn_model import ActorCriticNet, save_checkpoint
+from poke_harness.agents.nn_model import ActorCriticNet, load_checkpoint, save_checkpoint
 from poke_harness.core.actions import action_index_to_order, get_action_mask
 from poke_harness.core.features import encode_battle_state
 from poke_harness.core.state import (
@@ -160,6 +162,8 @@ class PPOTrainingPlayer(Player):
         rollout_steps: int,
         total_episodes: int,
         log_interval: int = 10,
+        save_path: str | Path | None = None,
+        save_every: int = 50,
         **kwargs: Any,
     ) -> None:
         self.trainer = trainer
@@ -167,10 +171,13 @@ class PPOTrainingPlayer(Player):
         self.rollout_steps = rollout_steps
         self.total_episodes = total_episodes
         self.log_interval = max(1, log_interval)
+        self.save_path = Path(save_path) if save_path is not None else None
+        self.save_every = save_every
         self._pending: dict[str, PendingTransition] = {}
         self.episodes_finished = 0
         self.updates_completed = 0
-        self._recent_wins: deque[int] = deque(maxlen=20)
+        self.total_wins: int = 0
+        self._recent_wins: deque[int] = deque(maxlen=50)
         self.last_metrics: dict[str, float] = {
             "policy_loss": 0.0,
             "value_loss": 0.0,
@@ -283,7 +290,10 @@ class PPOTrainingPlayer(Player):
     def _battle_finished_callback(self, battle: AbstractBattle) -> None:
         super()._battle_finished_callback(battle)
         self.episodes_finished += 1
-        self._recent_wins.append(1 if battle.won is True else 0)
+        won = battle.won is True
+        self._recent_wins.append(1 if won else 0)
+        if won:
+            self.total_wins += 1
 
         pending = self._pending.pop(battle.battle_tag, None)
         if pending is not None:
@@ -308,8 +318,18 @@ class PPOTrainingPlayer(Player):
             if len(self.buffer) >= self.rollout_steps:
                 self._run_update(last_value=0.0)
 
+        saved_milestone = (
+            self.save_every > 0
+            and self.save_path is not None
+            and self.episodes_finished % self.save_every == 0
+        )
+        if saved_milestone:
+            save_checkpoint(self.save_path, self.trainer.model)
+
+        is_save_step = self.save_every > 0 and self.episodes_finished % self.save_every == 0
         if (
             self.episodes_finished % self.log_interval == 0
+            or is_save_step
             or self.episodes_finished == self.total_episodes
         ):
             recent_wr = (
@@ -317,15 +337,47 @@ class PPOTrainingPlayer(Player):
                 if self._recent_wins
                 else 0.0
             )
+            total_wr = self.total_wins / self.episodes_finished
             print(
                 f"Episode {self.episodes_finished}/{self.total_episodes} | "
-                f"win_rate={recent_wr * 100:.1f}% | "
+                f"recent_wr={recent_wr * 100:.1f}% | "
+                f"total_wr={total_wr * 100:.1f}% | "
                 f"policy_loss={self.last_metrics['policy_loss']:.4f} | "
                 f"value_loss={self.last_metrics['value_loss']:.4f} | "
                 f"entropy={self.last_metrics['entropy']:.4f} | "
                 f"updates={self.updates_completed}",
                 flush=True,
             )
+            if saved_milestone:
+                print(f"Saved periodic checkpoint to {self.save_path}.", flush=True)
+
+
+def build_unique_accounts() -> tuple[AccountConfiguration, AccountConfiguration]:
+    """Generate unique Showdown trainer and opponent account configurations."""
+    tag = uuid.uuid4().hex[:8]
+    return (
+        AccountConfiguration(f"Tr{tag}", None),
+        AccountConfiguration(f"Op{tag}", None),
+    )
+
+
+def build_or_load_model(
+    hidden_sizes: tuple[int, ...],
+    init_from: str | Path | None = None,
+    device: str = "cpu",
+) -> ActorCriticNet:
+    """Create a fresh ActorCriticNet or resume from an existing checkpoint."""
+    if init_from is not None:
+        model = load_checkpoint(init_from, device=device)
+        model.train()
+        print(
+            f"Loaded checkpoint from {init_from} "
+            f"(input_dim={model.input_dim}, hidden_sizes={model.hidden_sizes}, "
+            f"action_dim={model.action_dim}).",
+            flush=True,
+        )
+        return model
+    return ActorCriticNet(hidden_sizes=hidden_sizes)
 
 
 def build_opponent(
@@ -333,17 +385,20 @@ def build_opponent(
     *,
     battle_format: str,
     server_configuration: ServerConfiguration,
+    **kwargs: Any,
 ) -> Player:
     """Instantiate a poke-env opponent player."""
     if name == "random":
         return RandomPlayer(
             battle_format=battle_format,
             server_configuration=server_configuration,
+            **kwargs,
         )
     if name == "heuristic":
         return SimpleHeuristicsPlayer(
             battle_format=battle_format,
             server_configuration=server_configuration,
+            **kwargs,
         )
     raise ValueError(f"Unsupported opponent '{name}'. Expected 'random' or 'heuristic'.")
 
@@ -351,7 +406,7 @@ def build_opponent(
 async def run_training(args: argparse.Namespace) -> None:
     """Run online PPO training against the selected Showdown opponent."""
     hidden_sizes = _parse_hidden_sizes(args.hidden_sizes)
-    model = ActorCriticNet(hidden_sizes=hidden_sizes)
+    model = build_or_load_model(hidden_sizes, init_from=args.init_from, device="cpu")
     config = PPOConfig(shaping_weight=args.shaping_weight)
     trainer = PPOTrainer(model=model, config=config, device="cpu")
     buffer = RolloutBuffer()
@@ -360,10 +415,12 @@ async def run_training(args: argparse.Namespace) -> None:
         websocket_url=f"ws://127.0.0.1:{args.port}/showdown/websocket",
         authentication_url=LocalhostServerConfiguration.authentication_url,
     )
+    trainer_account, opponent_account = build_unique_accounts()
     opponent = build_opponent(
         args.opponent,
         battle_format=DEFAULT_BATTLE_FORMAT,
         server_configuration=server_config,
+        account_configuration=opponent_account,
     )
     log_interval = 1 if args.episodes <= 10 else 10
     player = PPOTrainingPlayer(
@@ -372,11 +429,24 @@ async def run_training(args: argparse.Namespace) -> None:
         rollout_steps=args.rollout_steps,
         total_episodes=args.episodes,
         log_interval=log_interval,
+        save_path=args.save_path,
+        save_every=args.save_every,
         battle_format=DEFAULT_BATTLE_FORMAT,
         server_configuration=server_config,
+        account_configuration=trainer_account,
     )
 
-    await player.battle_against(opponent, n_battles=args.episodes)
+    try:
+        await player.battle_against(opponent, n_battles=args.episodes)
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        player.flush()
+        save_checkpoint(args.save_path, model)
+        print(
+            f"\nTraining interrupted at {player.episodes_finished}/{args.episodes} episodes. "
+            f"Saved checkpoint to {args.save_path}.",
+            flush=True,
+        )
+        return
 
     final_metrics = player.flush()
     if final_metrics is not None:
@@ -441,6 +511,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Destination path for saved PyTorch checkpoint (default: 'models/nn_ppo.pt').",
     )
     parser.add_argument(
+        "--init-from",
+        type=str,
+        default=None,
+        help="Optional checkpoint path to initialize weights and resume training from.",
+    )
+    parser.add_argument(
+        "--save-every",
+        type=int,
+        default=50,
+        help="Save a periodic checkpoint every N episodes (0 disables periodic saves; default: 50).",
+    )
+    parser.add_argument(
         "--port",
         type=str,
         default=os.environ.get("SHOWDOWN_PORT", "8001"),
@@ -451,6 +533,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--episodes must be a positive integer.")
     if args.rollout_steps <= 0:
         parser.error("--rollout-steps must be a positive integer.")
+    if args.save_every < 0:
+        parser.error("--save-every must be a non-negative integer.")
     _parse_hidden_sizes(args.hidden_sizes)
     return args
 
