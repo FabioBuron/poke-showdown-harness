@@ -32,6 +32,7 @@ from poke_harness.core.state import (
     ActivePokemonState,
     BattleState,
     BenchPokemonState,
+    _extract_level,
     extract_battle_state,
 )
 from poke_harness.training.ppo import (
@@ -131,6 +132,7 @@ def _extract_final_battle_state(battle: AbstractBattle) -> BattleState:
             ),
             boosts=dict(my_active_poke.boosts),
             base_speed=int((my_active_poke.base_stats or {}).get("spe", 0)),
+            level=_extract_level(my_active_poke),
         )
         if my_active_poke is not None
         else _empty_active_pokemon()
@@ -148,6 +150,7 @@ def _extract_final_battle_state(battle: AbstractBattle) -> BattleState:
             ),
             boosts=dict(opp_active_poke.boosts),
             base_speed=int((opp_active_poke.base_stats or {}).get("spe", 0)),
+            level=_extract_level(opp_active_poke),
         )
         if opp_active_poke is not None
         else _empty_active_pokemon()

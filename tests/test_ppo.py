@@ -104,7 +104,7 @@ class PBRSTests(unittest.TestCase):
         pot_brn = compute_board_potential(_make_state(opp_status="BRN"))
         pot_tox = compute_board_potential(_make_state(opp_status="tox"))
 
-        self.assertAlmostEqual(pot_slp, pot_frz, places=12)
+        self.assertGreater(pot_frz, pot_slp)
         self.assertAlmostEqual(pot_psn, pot_brn, places=12)
         self.assertAlmostEqual(pot_psn, pot_tox, places=12)
         self.assertGreater(pot_slp, pot_par)
@@ -137,12 +137,12 @@ class PBRSTests(unittest.TestCase):
         )
         pot_pos = compute_board_potential(extreme_pos)
         pot_neg = compute_board_potential(extreme_neg)
-        self.assertGreaterEqual(pot_pos, -0.5)
-        self.assertLessEqual(pot_pos, 0.5)
-        self.assertEqual(pot_pos, 0.5)
-        self.assertGreaterEqual(pot_neg, -0.5)
-        self.assertLessEqual(pot_neg, 0.5)
-        self.assertEqual(pot_neg, -0.5)
+        self.assertGreaterEqual(pot_pos, -0.35)
+        self.assertLessEqual(pot_pos, 0.35)
+        self.assertEqual(pot_pos, 0.35)
+        self.assertGreaterEqual(pot_neg, -0.35)
+        self.assertLessEqual(pot_neg, 0.35)
+        self.assertEqual(pot_neg, -0.35)
 
     def test_pbrs_anti_farming_invariance(self) -> None:
         state_a = _make_state(
@@ -210,6 +210,21 @@ class PBRSTests(unittest.TestCase):
             battle_finished=True,
             won=False,
         )
+        # Terminal absorbing potential Phi(s_T) = 0.0 -> shaping = 0.0 - Phi(state_a)
+        expected_terminal_shaping = -compute_board_potential(state_a)
+        self.assertAlmostEqual(win_reward, 1.0 + expected_terminal_shaping, places=12)
+        self.assertAlmostEqual(loss_reward, -1.0 + expected_terminal_shaping, places=12)
+
+        # Verify telescoping over a multi-step episode ending in terminal state:
+        # sum of shaping terms == -Phi(s_0)
+        s0 = _make_state(my_hp=1.0, opp_hp=1.0)
+        s1 = _make_state(my_hp=0.8, opp_hp=0.4, opp_status="SLP")
+        s2 = _make_state(my_hp=0.8, opp_hp=0.0, opp_remaining=0)
+        total_shaping = (
+            compute_turn_reward(s0, s1, battle_finished=False, won=None)
+            + (compute_turn_reward(s1, s2, battle_finished=True, won=True) - 1.0)
+        )
+        self.assertAlmostEqual(total_shaping, -compute_board_potential(s0), places=12)
         self.assertGreater(win_reward, 0.9)
         self.assertLess(loss_reward, -0.9)
 
@@ -334,6 +349,78 @@ class PPOTrainerTests(unittest.TestCase):
                 "total_loss": 0.0,
             },
         )
+
+    def test_all_forced_batch_skips_actor_loss_trains_critic_without_nan(self) -> None:
+        torch.manual_seed(11)
+        model = SlotActorCriticNet(hidden_dim=32)
+        trainer = PPOTrainer(
+            model,
+            PPOConfig(epochs=2, batch_size=4, entropy_coef=0.05),
+            device="cpu",
+        )
+        initial_move_head = [p.detach().clone() for p in model.move_actor_head.parameters()]
+        initial_critic = [p.detach().clone() for p in model.critic_head.parameters()]
+
+        buf = RolloutBuffer()
+        forced_mask = np.array([True] + [False] * 8, dtype=bool)
+        for i in range(6):
+            obs = np.random.rand(FEATURE_DIM).astype(np.float32)
+            buf.add(obs, forced_mask, 0, 0.0, 1.0 if i == 5 else 0.0, 0.0, i == 5)
+
+        metrics = trainer.update(buf, last_value=0.0)
+        for k, v in metrics.items():
+            self.assertTrue(math.isfinite(v), msg=f"{k} not finite: {v}")
+        self.assertEqual(metrics["policy_loss"], 0.0)
+        self.assertEqual(metrics["entropy"], 0.0)
+        self.assertGreater(metrics["value_loss"], 0.0)
+
+        # Actor head weights unchanged when there are zero decision turns
+        for before, after in zip(
+            initial_move_head, model.move_actor_head.parameters(), strict=True
+        ):
+            self.assertTrue(torch.equal(before, after.detach()))
+        # Critic head weights updated
+        self.assertTrue(
+            any(
+                not torch.equal(before, after.detach())
+                for before, after in zip(
+                    initial_critic, model.critic_head.parameters(), strict=True
+                )
+            )
+        )
+
+    def test_forced_turns_excluded_from_policy_loss_and_entropy(self) -> None:
+        torch.manual_seed(29)
+        model = SlotActorCriticNet(hidden_dim=32)
+        trainer = PPOTrainer(
+            model,
+            PPOConfig(epochs=1, batch_size=8, entropy_coef=0.02),
+            device="cpu",
+        )
+        buf = RolloutBuffer()
+        decision_mask = np.array([True, True] + [False] * 7, dtype=bool)
+        forced_mask = np.array([True] + [False] * 8, dtype=bool)
+        for i in range(8):
+            obs = np.random.rand(FEATURE_DIM).astype(np.float32)
+            mask = decision_mask if i < 4 else forced_mask
+            with torch.no_grad():
+                act_t, logp_t, val_t = model.act(
+                    torch.as_tensor(obs).unsqueeze(0),
+                    torch.as_tensor(mask).unsqueeze(0),
+                )
+            buf.add(
+                obs,
+                mask,
+                int(act_t.item()),
+                float(logp_t.item()),
+                0.2 if i % 2 == 0 else -0.1,
+                float(val_t.item()),
+                i == 7,
+            )
+
+        metrics = trainer.update(buf, last_value=0.0)
+        self.assertTrue(math.isfinite(metrics["policy_loss"]))
+        self.assertGreater(metrics["entropy"], 0.5)  # 2-option decisions -> ~ln(2)=0.693, not diluted by 0.0 forced turns
 
 
 def _load_train_ppo_module():

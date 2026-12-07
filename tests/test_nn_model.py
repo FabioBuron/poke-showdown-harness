@@ -309,6 +309,10 @@ class SlotActorCriticNetTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             slot_path = Path(tmpdir) / "slot_ckpt.pt"
             save_checkpoint(slot_path, slot_model)
+            payload = torch.load(slot_path, map_location="cpu", weights_only=True)
+            self.assertEqual(payload["config"]["feature_dim"], FEATURE_DIM)
+            self.assertTrue(payload["config"]["cross_context"])
+
             loaded_slot = load_checkpoint(slot_path, device="cpu")
 
             self.assertIsInstance(loaded_slot, SlotActorCriticNet)
@@ -344,6 +348,35 @@ class SlotActorCriticNetTests(unittest.TestCase):
                 loaded_mlp_logits, loaded_mlp_values = loaded_mlp(x)
             self.assertTrue(torch.allclose(loaded_mlp_logits, mlp_logits))
             self.assertTrue(torch.allclose(loaded_mlp_values, mlp_values))
+
+    def test_cross_slot_interaction_moves_and_bench(self) -> None:
+        torch.manual_seed(42)
+        model = SlotActorCriticNet(hidden_dim=64)
+        model.eval()
+        x = self._make_structured_obs(batch_size=2)
+
+        moves_start = CONTEXT_DIM
+        bench_start = CONTEXT_DIM + MOVE_SLOTS * MOVE_FEAT_DIM
+
+        x_mod_bench = x.clone()
+        x_mod_bench[:, bench_start + 1 : bench_start + BENCH_FEAT_DIM] += 0.35
+
+        x_mod_move = x.clone()
+        x_mod_move[:, moves_start + 1 : moves_start + MOVE_FEAT_DIM] += 0.35
+
+        with torch.no_grad():
+            base_logits, _ = model(x)
+            bench_mod_logits, _ = model(x_mod_bench)
+            move_mod_logits, _ = model(x_mod_move)
+
+        # Changing bench features must change move logits (0..3)
+        self.assertFalse(
+            torch.allclose(base_logits[:, :MOVE_SLOTS], bench_mod_logits[:, :MOVE_SLOTS])
+        )
+        # Changing move features must change bench logits (4..8)
+        self.assertFalse(
+            torch.allclose(base_logits[:, MOVE_SLOTS:], move_mod_logits[:, MOVE_SLOTS:])
+        )
 
 
 if __name__ == "__main__":

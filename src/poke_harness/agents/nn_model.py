@@ -166,14 +166,22 @@ class SlotActorCriticNet(_ActorCriticBase):
             _ortho_linear(hidden_dim, hidden_dim, gain=hidden_gain),
             nn.Tanh(),
         )
-        self.move_actor_head = _ortho_linear(hidden_dim, 1, gain=0.01)
+        self.move_actor_head = nn.Sequential(
+            _ortho_linear(3 * hidden_dim, hidden_dim, gain=hidden_gain),
+            nn.Tanh(),
+            _ortho_linear(hidden_dim, 1, gain=0.01),
+        )
         self.bench_encoder = nn.Sequential(
             _ortho_linear(hidden_dim + bench_dim, hidden_dim, gain=hidden_gain),
             nn.Tanh(),
             _ortho_linear(hidden_dim, hidden_dim, gain=hidden_gain),
             nn.Tanh(),
         )
-        self.bench_actor_head = _ortho_linear(hidden_dim, 1, gain=0.01)
+        self.bench_actor_head = nn.Sequential(
+            _ortho_linear(3 * hidden_dim, hidden_dim, gain=hidden_gain),
+            nn.Tanh(),
+            _ortho_linear(hidden_dim, 1, gain=0.01),
+        )
         self.critic_head = nn.Sequential(
             _ortho_linear(3 * hidden_dim, hidden_dim, gain=hidden_gain),
             nn.Tanh(),
@@ -201,18 +209,36 @@ class SlotActorCriticNet(_ActorCriticBase):
 
         ctx_moves = ctx.unsqueeze(1).expand(-1, self.move_slots, -1)
         move_emb = self.move_encoder(torch.cat([ctx_moves, moves_in], dim=-1))
-        move_logits = self.move_actor_head(move_emb).squeeze(-1)
 
         ctx_bench = ctx.unsqueeze(1).expand(-1, self.bench_slots, -1)
         bench_emb = self.bench_encoder(torch.cat([ctx_bench, bench_in], dim=-1))
-        bench_logits = self.bench_actor_head(bench_emb).squeeze(-1)
-
-        logits = torch.cat([move_logits, bench_logits], dim=-1)
 
         move_exists = moves_in[:, :, 0] > 0.5
         bench_exists = bench_in[:, :, 0] > 0.5
         move_pool = _masked_max_pool(move_emb, move_exists)
         bench_pool = _masked_max_pool(bench_emb, bench_exists)
+
+        move_ctx_in = torch.cat(
+            [
+                move_emb,
+                move_pool.unsqueeze(1).expand(-1, self.move_slots, -1),
+                bench_pool.unsqueeze(1).expand(-1, self.move_slots, -1),
+            ],
+            dim=-1,
+        )
+        move_logits = self.move_actor_head(move_ctx_in).squeeze(-1)
+
+        bench_ctx_in = torch.cat(
+            [
+                bench_emb,
+                move_pool.unsqueeze(1).expand(-1, self.bench_slots, -1),
+                bench_pool.unsqueeze(1).expand(-1, self.bench_slots, -1),
+            ],
+            dim=-1,
+        )
+        bench_logits = self.bench_actor_head(bench_ctx_in).squeeze(-1)
+
+        logits = torch.cat([move_logits, bench_logits], dim=-1)
 
         critic_in = torch.cat([ctx, move_pool, bench_pool], dim=-1)
         value = self.critic_head(critic_in).squeeze(-1)
@@ -233,12 +259,14 @@ def save_checkpoint(path: str | Path, model: PolicyNet) -> None:
         payload = {
             "arch": "slot",
             "config": {
+                "feature_dim": model.input_dim,
                 "hidden_dim": model.hidden_dim,
                 "context_dim": model.context_dim,
                 "move_slots": model.move_slots,
                 "move_dim": model.move_dim,
                 "bench_slots": model.bench_slots,
                 "bench_dim": model.bench_dim,
+                "cross_context": True,
             },
             "state_dict": model.state_dict(),
         }
@@ -264,6 +292,10 @@ def load_checkpoint(
     arch = payload.get("arch", "mlp")
     config = payload["config"]
     if arch == "slot":
+        if not config.get("cross_context", False):
+            raise ValueError(
+                "Incompatible legacy SlotActorCriticNet checkpoint without cross_context=True"
+            )
         model: PolicyNet = SlotActorCriticNet(
             hidden_dim=config["hidden_dim"],
             context_dim=config["context_dim"],

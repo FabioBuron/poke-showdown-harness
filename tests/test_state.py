@@ -6,9 +6,12 @@ from types import SimpleNamespace
 
 from poke_env.battle import Battle, Move, Pokemon, PokemonType, Status
 
+from poke_harness.core.actions import action_index_to_order, get_action_mask
 from poke_harness.core.state import (
     _extract_active_pokemon,
     compute_bench_multipliers,
+    est_max_hp,
+    est_stat,
     extract_battle_state,
 )
 
@@ -20,6 +23,7 @@ def _make_gen1_pokemon(
     hp: str = "100/100",
     active: bool = False,
     status: Status | None = None,
+    level: int = 80,
 ) -> Pokemon:
     pokemon = Pokemon(gen=1, species=species)
     for move_id in move_ids or []:
@@ -27,6 +31,7 @@ def _make_gen1_pokemon(
     pokemon.set_hp(hp)
     pokemon._active = active
     pokemon._status = status
+    pokemon._level = level
     return pokemon
 
 
@@ -387,6 +392,144 @@ class TestExtractBattleState(unittest.TestCase):
         self.assertEqual(len(state.my_moves), 1)
         self.assertFalse(state.my_moves[0].has_priority)
         self.assertEqual(state.my_moves[0].expected_damage, 0.0)
+
+    def test_gen1_level_scaling_and_stat_helpers(self) -> None:
+        self.assertEqual(est_max_hp(100, 100), float(int(((100 + 15) * 2 + 63) * 100 / 100) + 100 + 10))
+        self.assertEqual(est_stat(100, 100), float(int(((100 + 15) * 2 + 63) * 100 / 100) + 5))
+
+        battle = Battle(
+            "battle-gen1randombattle-level",
+            "player1",
+            logging.getLogger("test_state"),
+            gen=1,
+        )
+        # Level 100 Venusaur (base_speed=80) vs Level 60 Alakazam (base_speed=120)
+        # est_stat(80, 100) = 258 > est_stat(120, 60) = 204 -> Venusaur outspeeds!
+        my_active = _make_gen1_pokemon("venusaur", move_ids=["bodyslam"], active=True, level=100)
+        opp_active = _make_gen1_pokemon("alakazam", active=True, level=60)
+        battle._team = {"p1: Venusaur": my_active}
+        battle._available_moves = list(my_active.moves.values())
+        battle._available_switches = []
+        battle._opponent_team = {"p2: Alakazam": opp_active}
+
+        state_high = extract_battle_state(battle)
+        self.assertEqual(state_high.my_active.level, 100)
+        self.assertEqual(state_high.opponent_active.level, 60)
+        self.assertEqual(state_high.outspeeds, 1.0)
+        dmg_high = state_high.my_moves[0].expected_damage
+
+        # Drop Venusaur to level 50 -> slower and lower expected damage
+        my_active._level = 50
+        state_low = extract_battle_state(battle)
+        self.assertEqual(state_low.outspeeds, 0.0)
+        self.assertLess(state_low.my_moves[0].expected_damage, dmg_high)
+
+    def test_fixed_damage_explosion_high_crit_kills_and_accuracy_weighted(self) -> None:
+        battle = Battle(
+            "battle-gen1randombattle-specialmoves",
+            "player1",
+            logging.getLogger("test_state"),
+            gen=1,
+        )
+        my_active = _make_gen1_pokemon(
+            "gengar",
+            move_ids=["seismictoss", "sonicboom", "dragonrage", "superfang"],
+            active=True,
+            level=80,
+        )
+        opp_active = _make_gen1_pokemon("snorlax", hp="60/100", active=True, level=80)
+        opp_max_hp = est_max_hp(opp_active.base_stats["hp"], 80)
+
+        battle._team = {"p1: Gengar": my_active}
+        battle._available_moves = list(my_active.moves.values())
+        battle._available_switches = []
+        battle._opponent_team = {"p2: Snorlax": opp_active}
+
+        state = extract_battle_state(battle)
+        by_id = {m.id: m for m in state.my_moves}
+        self.assertAlmostEqual(by_id["seismictoss"].expected_damage, 80.0 / opp_max_hp, places=5)
+        self.assertAlmostEqual(by_id["sonicboom"].expected_damage, 20.0 / opp_max_hp, places=5)
+        self.assertAlmostEqual(by_id["dragonrage"].expected_damage, 40.0 / opp_max_hp, places=5)
+        self.assertAlmostEqual(by_id["superfang"].expected_damage, 0.3, places=5)
+
+        # Immunity overrides fixed damage
+        opp_ghost = _make_gen1_pokemon("gengar", active=True, level=80)
+        battle._opponent_team = {"p2: Gengar": opp_ghost}
+        state_ghost = extract_battle_state(battle)
+        by_id_ghost = {m.id: m for m in state_ghost.my_moves}
+        self.assertEqual(by_id_ghost["seismictoss"].expected_damage, 0.0)
+        self.assertEqual(by_id_ghost["sonicboom"].expected_damage, 0.0)
+
+        # Explosion half-def + is_self_ko, Slash high-crit ignores def boosts, kills_opponent & acc_weighted
+        golem = _make_gen1_pokemon(
+            "golem",
+            move_ids=["explosion", "slash", "fireblast"],
+            active=True,
+            level=80,
+        )
+        cloyster = _make_gen1_pokemon("cloyster", hp="20/100", active=True, level=80)
+        cloyster._boosts["def"] = 4
+        battle._team = {"p1: Golem": golem}
+        battle._available_moves = list(golem.moves.values())
+        battle._opponent_team = {"p2: Cloyster": cloyster}
+
+        state_exp = extract_battle_state(battle)
+        by_id_exp = {m.id: m for m in state_exp.my_moves}
+        self.assertTrue(by_id_exp["explosion"].is_self_ko)
+        self.assertFalse(by_id_exp["slash"].is_self_ko)
+        self.assertTrue(by_id_exp["explosion"].kills_opponent)
+        # accuracy_weighted_damage <= min(expected_damage, opp_hp) * acc
+        fb = by_id_exp["fireblast"]
+        self.assertLessEqual(fb.accuracy_weighted_damage, 0.2 + 1e-6)
+        self.assertGreater(by_id_exp["slash"].expected_damage, 0.0)
+
+    def test_bench_slot_alignment_after_fainted_pokemon_and_bench_flags(self) -> None:
+        battle = Battle(
+            "battle-gen1randombattle-benchalign",
+            "player1",
+            logging.getLogger("test_state"),
+            gen=1,
+        )
+        my_active = _make_gen1_pokemon("snorlax", move_ids=["bodyslam"], active=True, level=80)
+        fainted_first = _make_gen1_pokemon("chansey", hp="0/100", status=Status.FNT, level=80)
+        alive_fast = _make_gen1_pokemon("jolteon", hp="90/100", status=None, level=80)
+        alive_sleep = _make_gen1_pokemon("exeggutor", hp="80/100", status=Status.SLP, level=80)
+        alive_par = _make_gen1_pokemon("starmie", hp="70/100", status=Status.PAR, level=80)
+        opp_active = _make_gen1_pokemon("alakazam", active=True, level=80)
+
+        # Put fainted pokemon FIRST in battle.team before alive switches
+        battle._team = {
+            "p1: Snorlax": my_active,
+            "p1: Chansey": fainted_first,
+            "p1: Jolteon": alive_fast,
+            "p1: Exeggutor": alive_sleep,
+            "p1: Starmie": alive_par,
+        }
+        battle._available_moves = list(my_active.moves.values())
+        battle._available_switches = [alive_fast, alive_sleep, alive_par]
+        battle._opponent_team = {"p2: Alakazam": opp_active}
+
+        state = extract_battle_state(battle)
+        mask = get_action_mask(battle)
+
+        # my_bench[0..2] must align 1-to-1 with available_switches and mask[4..6]
+        self.assertEqual([b.species for b in state.my_bench], ["jolteon", "exeggutor", "starmie", "chansey"])
+        for idx, bench_mon in enumerate(state.my_bench):
+            self.assertEqual(bench_mon.can_switch, mask[4 + idx])
+            if bench_mon.can_switch:
+                order = action_index_to_order(battle, 4 + idx)
+                self.assertEqual(order.order.species, bench_mon.species)
+
+        self.assertEqual(state.my_bench[0].bench_outspeeds, 1.0)  # Jolteon 130 > Alakazam 120
+        self.assertFalse(state.my_bench[0].is_incapacitated)
+        self.assertFalse(state.my_bench[0].is_paralyzed)
+
+        self.assertTrue(state.my_bench[1].is_incapacitated)
+        self.assertFalse(state.my_bench[1].is_paralyzed)
+
+        self.assertEqual(state.my_bench[2].bench_outspeeds, 0.0)  # Paralyzed Starmie 115*0.25 < 120
+        self.assertTrue(state.my_bench[2].is_paralyzed)
+        self.assertFalse(state.my_bench[2].is_incapacitated)
 
 
 if __name__ == "__main__":

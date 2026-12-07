@@ -13,12 +13,15 @@ from torch import nn
 from poke_harness.agents.nn_model import PolicyNet
 from poke_harness.core.state import BattleState
 
+# PBRS audit constants:
+# - FRZ is weighted above SLP (0.08 >= 0.06) because Gen 1 freeze is effectively a permanent KO.
+# - Potential is clipped to [-0.35, 0.35] to keep shaping bounded well below terminal +-1.0.
 _ALIVE_WEIGHT = 0.05
 _HP_WEIGHT = 0.08
-_POTENTIAL_CLIP = 0.5
+_POTENTIAL_CLIP = 0.35
 _STATUS_WEIGHTS: dict[str, float] = {
     "SLP": 0.06,
-    "FRZ": 0.06,
+    "FRZ": 0.08,
     "PAR": 0.035,
     "BRN": 0.02,
     "PSN": 0.02,
@@ -34,7 +37,7 @@ def _status_weight(status: str | None) -> float:
 
 
 def compute_board_potential(state: BattleState) -> float:
-    """Compute bounded Gen 1 board potential ``Phi(s)`` in ``[-0.5, 0.5]``."""
+    """Compute bounded Gen 1 board potential ``Phi(s)`` in ``[-0.35, 0.35]``."""
     my_active_alive = (
         1 if (state.my_active is not None and state.my_active.hp_fraction > 0.0) else 0
     )
@@ -68,12 +71,13 @@ def compute_turn_reward(
     shaping_weight: float = 1.0,
 ) -> float:
     """Compute PBRS-shaped turn reward plus terminal win/loss signal."""
-    shaping = (
-        shaping_weight
-        * (compute_board_potential(curr_state) - compute_board_potential(prev_state))
-        if prev_state is not None
-        else 0.0
-    )
+    # Absorbing terminal potential Phi(s_T) = 0.0 (Ng, Harada & Russell 1999)
+    # prevents double-counting the final KO with the terminal +-1.0 reward.
+    if prev_state is not None:
+        curr_potential = 0.0 if battle_finished else compute_board_potential(curr_state)
+        shaping = shaping_weight * (curr_potential - compute_board_potential(prev_state))
+    else:
+        shaping = 0.0
     if battle_finished and won is True:
         terminal = 1.0
     elif battle_finished and won is False:
@@ -295,9 +299,16 @@ class PPOTrainer:
                     )
                     * advantages
                 )
-                policy_loss = -torch.min(surr1, surr2).mean()
+                decision_mask = masks.sum(dim=-1) > 1.5
+                has_decisions = bool(decision_mask.any().item())
+                if has_decisions:
+                    policy_loss = -torch.min(surr1, surr2)[decision_mask].mean()
+                    entropy_mean = entropy[decision_mask].mean()
+                else:
+                    zero = torch.zeros((), device=self.device, dtype=values.dtype)
+                    policy_loss = zero
+                    entropy_mean = zero
                 value_loss = F.mse_loss(values, returns)
-                entropy_mean = entropy.mean()
                 total_loss = (
                     policy_loss
                     + self.config.value_coef * value_loss
@@ -311,14 +322,15 @@ class PPOTrainer:
                 )
                 self.optimizer.step()
 
-                policy_losses.append(float(policy_loss.item()))
+                if has_decisions:
+                    policy_losses.append(float(policy_loss.item()))
+                    entropies.append(float(entropy_mean.item()))
                 value_losses.append(float(value_loss.item()))
-                entropies.append(float(entropy_mean.item()))
                 total_losses.append(float(total_loss.item()))
 
         return {
-            "policy_loss": float(np.mean(policy_losses)),
+            "policy_loss": float(np.mean(policy_losses)) if policy_losses else 0.0,
             "value_loss": float(np.mean(value_losses)),
-            "entropy": float(np.mean(entropies)),
+            "entropy": float(np.mean(entropies)) if entropies else 0.0,
             "total_loss": float(np.mean(total_losses)),
         }

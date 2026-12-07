@@ -36,6 +36,7 @@ def _make_active(
     status: str | None = None,
     boosts: dict[str, int] | None = None,
     base_speed: int = 120,
+    level: int = 80,
 ) -> ActivePokemonState:
     return ActivePokemonState(
         species=species,
@@ -44,6 +45,7 @@ def _make_active(
         status=status,
         boosts=boosts if boosts is not None else {},
         base_speed=base_speed,
+        level=level,
     )
 
 
@@ -90,7 +92,7 @@ def _make_bench(
 
 class TestEncodeBattleState(unittest.TestCase):
     def test_dtype_and_shape(self) -> None:
-        self.assertEqual(FEATURE_DIM, 127)
+        self.assertEqual(FEATURE_DIM, 156)
         state = BattleState(
             turn=1,
             my_active=_make_active(),
@@ -357,3 +359,56 @@ class TestEncodeBattleState(unittest.TestCase):
         self.assertEqual(float(v_qa[moves_start + 13]), 1.0)
         self.assertGreater(float(v_qa[moves_start + 14]), 0.0)
         self.assertEqual(float(v_sd[moves_start + 14]), 0.0)
+
+    def test_v2_level_move_and_bench_feature_positions(self) -> None:
+        my_active = _make_active("golem", level=74)
+        opp_active = _make_active("chansey", level=68)
+        move = MoveInfo(
+            id="explosion",
+            type="normal",
+            category="physical",
+            base_power=170,
+            accuracy=1.0,
+            type_multiplier=1.0,
+            is_stab=False,
+            expected_damage=0.85,
+            is_self_ko=True,
+            kills_opponent=True,
+            accuracy_weighted_damage=0.72,
+        )
+        bench = BenchPokemonState(
+            species="jolteon",
+            hp_fraction=0.9,
+            types=["electric"],
+            status="slp",
+            fainted=False,
+            offensive_multiplier=1.0,
+            defensive_multiplier=1.0,
+            can_switch=True,
+            bench_outspeeds=1.0,
+            is_incapacitated=True,
+            is_paralyzed=False,
+        )
+        state = BattleState(
+            turn=3,
+            my_active=my_active,
+            my_moves=[move],
+            my_bench=[bench],
+            opponent_active=opp_active,
+            opponent_remaining_pokemon=5,
+            force_switch=False,
+        )
+        vec = encode_battle_state(state)
+        self.assertAlmostEqual(float(vec[GLOBAL_FEATURE_DIM + 17]), 0.74, places=6)
+        opp_level_idx = GLOBAL_FEATURE_DIM + ACTIVE_FEATURE_DIM + MY_ACTIVE_MATCHUP_DIM + 17
+        self.assertAlmostEqual(float(vec[opp_level_idx]), 0.68, places=6)
+
+        moves_start = GLOBAL_FEATURE_DIM + 2 * ACTIVE_FEATURE_DIM + MY_ACTIVE_MATCHUP_DIM
+        self.assertEqual(float(vec[moves_start + 15]), 1.0)
+        self.assertEqual(float(vec[moves_start + 16]), 1.0)
+        self.assertAlmostEqual(float(vec[moves_start + 17]), 0.72, places=6)
+
+        bench_start = moves_start + NUM_MOVE_SLOTS * MOVE_FEATURE_DIM
+        self.assertEqual(float(vec[bench_start + 5]), 1.0)
+        self.assertEqual(float(vec[bench_start + 6]), 1.0)
+        self.assertEqual(float(vec[bench_start + 7]), 0.0)

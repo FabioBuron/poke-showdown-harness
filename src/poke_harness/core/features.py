@@ -1,6 +1,6 @@
 """Fixed-size float32 feature encoder for ``BattleState``.
 
-Feature vector layout (``FEATURE_DIM = 127``):
+Feature vector layout (``FEATURE_DIM = 156``):
 - ``[0:6]``    Global features (``GLOBAL_FEATURE_DIM = 6``):
   - ``0``: ``force_switch`` (1.0 or 0.0)
   - ``1``: ``my_remaining / 6.0``
@@ -8,16 +8,17 @@ Feature vector layout (``FEATURE_DIM = 127``):
   - ``3``: ``min(turn / 100.0, 1.0)``
   - ``4``: ``opponent_has_sleep`` (1.0 or 0.0)
   - ``5``: ``outspeeds`` (0.0, 0.5, or 1.0)
-- ``[6:25]``   My active Pokémon (``ACTIVE_FEATURE_DIM + MY_ACTIVE_MATCHUP_DIM = 17 + 2 = 19``):
+- ``[6:26]``   My active Pokémon (``ACTIVE_FEATURE_DIM + MY_ACTIVE_MATCHUP_DIM = 18 + 2 = 20``):
   - ``0``: ``hp_fraction``
   - ``1``: ``base_speed / 255.0``
   - ``2:7``: status one-hot (``PAR``, ``SLP``, ``FRZ``, ``BRN``, ``PSN``; ``TOX`` -> ``PSN``)
   - ``7:12``: normalized stat boosts (``atk``, ``def``, ``spa``, ``spd``, ``spe``) in ``[0.0, 1.0]``
   - ``12:17``: base stats (``base_hp``, ``base_atk``, ``base_def``, ``base_spa``, ``base_spd``) / 255.0
-  - ``17:19``: ``offensive_multiplier / 4.0``, ``defensive_multiplier / 4.0``
-- ``[25:42]``  Opponent active Pokémon (``ACTIVE_FEATURE_DIM = 17``), first 17 features.
-- ``[42:102]`` My moves (``NUM_MOVE_SLOTS * MOVE_FEATURE_DIM = 4 * 15 = 60``):
-  Each 15-feature slot:
+  - ``17``: ``level / 100.0``
+  - ``18:20``: ``offensive_multiplier / 4.0``, ``defensive_multiplier / 4.0``
+- ``[26:44]``  Opponent active Pokémon (``ACTIVE_FEATURE_DIM = 18``), first 18 features.
+- ``[44:116]`` My moves (``NUM_MOVE_SLOTS * MOVE_FEATURE_DIM = 4 * 18 = 72``):
+  Each 18-feature slot:
   - ``0``: ``exists`` (1.0 or 0.0)
   - ``1``: ``base_power / 150.0``
   - ``2``: ``accuracy`` (divided by 100.0 if > 1.0)
@@ -31,13 +32,19 @@ Feature vector layout (``FEATURE_DIM = 127``):
   - ``12``: ``is_self_boost`` (1.0 or 0.0)
   - ``13``: ``has_priority`` (1.0 or 0.0)
   - ``14``: ``expected_damage`` in ``[0.0, 1.0]``
-- ``[102:127]`` My bench (``NUM_BENCH_SLOTS * BENCH_FEATURE_DIM = 5 * 5 = 25``):
-  Each 5-feature slot:
+  - ``15``: ``is_self_ko`` (1.0 or 0.0)
+  - ``16``: ``kills_opponent`` (1.0 or 0.0)
+  - ``17``: ``accuracy_weighted_damage`` in ``[0.0, 1.0]``
+- ``[116:156]`` My bench (``NUM_BENCH_SLOTS * BENCH_FEATURE_DIM = 5 * 8 = 40``):
+  Each 8-feature slot:
   - ``0``: ``exists`` (1.0 or 0.0)
   - ``1``: ``hp_fraction``
   - ``2``: ``can_switch`` (1.0 or 0.0)
   - ``3``: ``offensive_multiplier / 4.0``
   - ``4``: ``defensive_multiplier / 4.0``
+  - ``5``: ``bench_outspeeds`` (0.0, 0.5, or 1.0)
+  - ``6``: ``is_incapacitated`` (1.0 or 0.0)
+  - ``7``: ``is_paralyzed`` (1.0 or 0.0)
 """
 
 from __future__ import annotations
@@ -59,10 +66,10 @@ NUM_MOVE_SLOTS: int = 4
 NUM_BENCH_SLOTS: int = 5
 
 GLOBAL_FEATURE_DIM: int = 6
-ACTIVE_FEATURE_DIM: int = 17
+ACTIVE_FEATURE_DIM: int = 18
 MY_ACTIVE_MATCHUP_DIM: int = 2
-MOVE_FEATURE_DIM: int = 15
-BENCH_FEATURE_DIM: int = 5
+MOVE_FEATURE_DIM: int = 18
+BENCH_FEATURE_DIM: int = 8
 
 FEATURE_DIM: int = (
     GLOBAL_FEATURE_DIM
@@ -118,6 +125,7 @@ def _encode_active(pokemon: ActivePokemonState, out: np.ndarray, offset: int) ->
     out[base_stats_offset + 2] = _clip01(float(pokemon.base_def) / 255.0)
     out[base_stats_offset + 3] = _clip01(float(pokemon.base_spa) / 255.0)
     out[base_stats_offset + 4] = _clip01(float(pokemon.base_spd) / 255.0)
+    out[offset + 17] = _clip01(float(pokemon.level) / 100.0)
 
 
 def _encode_move(move: MoveInfo, out: np.ndarray, offset: int) -> None:
@@ -142,6 +150,9 @@ def _encode_move(move: MoveInfo, out: np.ndarray, offset: int) -> None:
     out[offset + 12] = 1.0 if move.is_self_boost else 0.0
     out[offset + 13] = 1.0 if move.has_priority else 0.0
     out[offset + 14] = _clip01(float(move.expected_damage))
+    out[offset + 15] = 1.0 if move.is_self_ko else 0.0
+    out[offset + 16] = 1.0 if move.kills_opponent else 0.0
+    out[offset + 17] = _clip01(float(move.accuracy_weighted_damage))
 
 
 def _encode_bench(pokemon: BenchPokemonState, out: np.ndarray, offset: int) -> None:
@@ -150,6 +161,9 @@ def _encode_bench(pokemon: BenchPokemonState, out: np.ndarray, offset: int) -> N
     out[offset + 2] = 1.0 if pokemon.can_switch else 0.0
     out[offset + 3] = _clip01(float(pokemon.offensive_multiplier) / 4.0)
     out[offset + 4] = _clip01(float(pokemon.defensive_multiplier) / 4.0)
+    out[offset + 5] = _clip01(float(pokemon.bench_outspeeds))
+    out[offset + 6] = 1.0 if pokemon.is_incapacitated else 0.0
+    out[offset + 7] = 1.0 if pokemon.is_paralyzed else 0.0
 
 
 def encode_battle_state(state: BattleState) -> np.ndarray:

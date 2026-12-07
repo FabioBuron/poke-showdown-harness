@@ -1,0 +1,124 @@
+from __future__ import annotations
+
+import importlib.util
+import logging
+import math
+import sys
+import unittest
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+from poke_env.battle import Battle, Move, Pokemon
+from poke_env.player import Player
+from poke_env.player.battle_order import DefaultBattleOrder
+
+
+def _load_pretrain_bc_module():
+    script_path = Path(__file__).resolve().parent.parent / "scripts" / "pretrain_bc.py"
+    spec = importlib.util.spec_from_file_location("pretrain_bc_script", script_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["pretrain_bc_script"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+class PretrainBCTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.pretrain_bc = _load_pretrain_bc_module()
+
+    def test_compute_masked_bc_loss_zero_illegal_grad_and_no_nan(self) -> None:
+        logits = torch.tensor(
+            [
+                [1.0, 2.0, -0.5, 1e6, -1e6, 0.3, 0.0, 0.0, 0.0],
+                [0.5, -1e9, 1e9, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ],
+            dtype=torch.float32,
+            requires_grad=True,
+        )
+        masks = torch.tensor(
+            [
+                [True, True, True, False, False, True, False, False, False],
+                [True, False, False, False, False, False, False, False, False],
+            ],
+            dtype=torch.bool,
+        )
+        targets = torch.tensor([1, 0], dtype=torch.long)
+
+        loss, entropy = self.pretrain_bc.compute_masked_bc_loss(
+            logits, masks, targets, label_smoothing=0.08
+        )
+        self.assertTrue(torch.isfinite(loss))
+        self.assertTrue(torch.isfinite(entropy))
+        loss.backward()
+
+        assert logits.grad is not None
+        self.assertTrue(torch.isfinite(logits.grad).all())
+        # Illegal positions must receive exact 0.0 gradient
+        self.assertTrue(torch.equal(logits.grad[~masks], torch.zeros_like(logits.grad[~masks])))
+
+        # Row 1 has K=1 legal action -> entropy is 0.0, loss is 0.0; Row 0 has K=4 -> target prob 0.92, others 0.08/3
+        row0_logits = logits.detach()[0, masks[0]]
+        row0_log_probs = F.log_softmax(row0_logits, dim=-1)
+        expected_target = torch.tensor([0.08 / 3.0, 0.92, 0.08 / 3.0, 0.08 / 3.0])
+        self.assertAlmostEqual(float(expected_target.sum().item()), 1.0, places=6)
+        expected_row0_loss = float(-(expected_target * row0_log_probs).sum().item())
+        self.assertAlmostEqual(float(loss.item()), expected_row0_loss / 2.0, places=5)
+
+    def test_order_to_action_index_moves_switches_and_force_switch(self) -> None:
+        battle = Battle(
+            "battle-gen1randombattle-bcmap",
+            "player1",
+            logging.getLogger("test_pretrain_bc"),
+            gen=1,
+        )
+        m0 = Move("thunderbolt", gen=1)
+        m1 = Move("thunderwave", gen=1)
+        p_active = Pokemon(gen=1, species="jolteon")
+        p_active._moves = {"thunderbolt": m0, "thunderwave": m1}
+        p_active._active = True
+
+        p_bench0 = Pokemon(gen=1, species="snorlax")
+        p_bench1 = Pokemon(gen=1, species="chansey")
+        opp = Pokemon(gen=1, species="starmie")
+        opp._active = True
+
+        battle._team = {
+            "p1: Jolteon": p_active,
+            "p1: Snorlax": p_bench0,
+            "p1: Chansey": p_bench1,
+        }
+        battle._available_moves = [m0, m1]
+        battle._available_switches = [p_bench0, p_bench1]
+        battle._opponent_team = {"p2: Starmie": opp}
+        battle._force_switch = False
+
+        self.assertEqual(
+            self.pretrain_bc.order_to_action_index(battle, Player.create_order(m0)), 0
+        )
+        self.assertEqual(
+            self.pretrain_bc.order_to_action_index(battle, Player.create_order(m1)), 1
+        )
+        self.assertEqual(
+            self.pretrain_bc.order_to_action_index(battle, Player.create_order(p_bench0)), 4
+        )
+        self.assertEqual(
+            self.pretrain_bc.order_to_action_index(battle, Player.create_order(p_bench1)), 5
+        )
+        self.assertIsNone(
+            self.pretrain_bc.order_to_action_index(battle, DefaultBattleOrder())
+        )
+
+        battle._force_switch = True
+        self.assertIsNone(
+            self.pretrain_bc.order_to_action_index(battle, Player.create_order(m0))
+        )
+        self.assertEqual(
+            self.pretrain_bc.order_to_action_index(battle, Player.create_order(p_bench1)), 5
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

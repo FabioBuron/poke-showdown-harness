@@ -24,6 +24,9 @@ class MoveInfo(BaseModel):
     is_self_boost: bool = False
     has_priority: bool = False
     expected_damage: float = 0.0
+    is_self_ko: bool = False
+    kills_opponent: bool = False
+    accuracy_weighted_damage: float = 0.0
 
 
 class ActivePokemonState(BaseModel):
@@ -38,6 +41,7 @@ class ActivePokemonState(BaseModel):
     base_def: int = 80
     base_spa: int = 80
     base_spd: int = 80
+    level: int = 80
     offensive_multiplier: float = 1.0
     defensive_multiplier: float = 1.0
 
@@ -51,6 +55,9 @@ class BenchPokemonState(BaseModel):
     offensive_multiplier: float
     defensive_multiplier: float
     can_switch: bool
+    bench_outspeeds: float = 0.5
+    is_incapacitated: bool = False
+    is_paralyzed: bool = False
 
 
 class BattleState(BaseModel):
@@ -123,6 +130,25 @@ def _move_priority(move: Move) -> int:
         return int((getattr(move, "entry", None) or {}).get("priority", 0))
 
 
+def est_max_hp(base_hp: int, level: int) -> float:
+    """Estimate Gen 1 max HP assuming max DVs (15) and standard Random Battle Stat Exp."""
+    return float(int(((base_hp + 15) * 2 + 63) * level / 100) + level + 10)
+
+
+def est_stat(base_stat: int, level: int) -> float:
+    """Estimate Gen 1 non-HP stat assuming max DVs (15) and standard Random Battle Stat Exp."""
+    return float(int(((base_stat + 15) * 2 + 63) * level / 100) + 5)
+
+
+def _extract_level(pokemon: Pokemon) -> int:
+    raw = getattr(pokemon, "level", None)
+    if raw:
+        val = int(raw)
+        if val > 0:
+            return val
+    return 80
+
+
 def _boost_multiplier(stage: int) -> float:
     stage = max(-6, min(6, int(stage)))
     return (2.0 + stage) / 2.0 if stage >= 0 else 2.0 / (2.0 - stage)
@@ -130,8 +156,9 @@ def _boost_multiplier(stage: int) -> float:
 
 def _effective_speed(active: ActivePokemonState) -> float:
     spe_boost = _boost_multiplier(active.boosts.get("spe", 0))
-    par_mult = 0.25 if active.status == "par" else 1.0
-    return float(active.base_speed) * spe_boost * par_mult
+    status = (active.status or "").strip().upper()
+    par_mult = 0.25 if status == "PAR" else 1.0
+    return est_stat(active.base_speed, active.level) * spe_boost * par_mult
 
 
 def _extract_active_pokemon(
@@ -153,6 +180,7 @@ def _extract_active_pokemon(
         base_def=int(base_stats.get("def", 80)),
         base_spa=int(base_stats.get("spa", 80)),
         base_spd=int(base_stats.get("spd", 80)),
+        level=_extract_level(pokemon),
         offensive_multiplier=float(offensive_multiplier),
         defensive_multiplier=float(defensive_multiplier),
     )
@@ -165,6 +193,7 @@ def _extract_move_info(
     my_active_state: ActivePokemonState,
     opp_active_state: ActivePokemonState,
 ) -> MoveInfo:
+    move_id = move.id.lower()
     move_type = move.type.name.lower() if move.type is not None else "normal"
     category_name = (
         move.category.name.lower()
@@ -187,38 +216,81 @@ def _extract_move_info(
     inflicts_other_status = bool(
         (move.status in {Status.BRN, Status.PSN, Status.TOX, Status.FRZ}) and (not self_target)
     )
-    is_heal = bool((move.heal is not None and move.heal > 0) or move.id == "rest")
+    is_heal = bool((move.heal is not None and move.heal > 0) or move_id == "rest")
     is_self_boost = bool(
         any(v > 0 for v in (move.self_boost or {}).values())
         or (self_target and any(v > 0 for v in (move.boosts or {}).values()))
     )
     has_priority = _move_priority(move) > 0
+    is_self_ko = move_id in {"explosion", "selfdestruct"} or bool(
+        getattr(move, "self_destruct", None)
+    )
 
-    if category_name == "status" or move.base_power <= 0:
+    opp_max_hp = max(est_max_hp(opp_active_state.base_hp, opp_active_state.level), 1.0)
+    if category_name == "status" or type_multiplier == 0.0:
         expected_damage = 0.0
-    else:
+    elif move_id in ("seismictoss", "nightshade"):
+        expected_damage = float(my_active_state.level) / opp_max_hp
+    elif move_id == "sonicboom":
+        expected_damage = 20.0 / opp_max_hp
+    elif move_id == "dragonrage":
+        expected_damage = 40.0 / opp_max_hp
+    elif move_id == "superfang":
+        expected_damage = 0.5 * max(0.0, float(opp_active_state.hp_fraction))
+    elif move.base_power > 0:
+        is_high_crit = move_id in {"slash", "razorleaf", "crabhammer", "karatechop"}
         if category_name == "physical":
-            atk_eff = float(my_active_state.base_atk) * _boost_multiplier(
-                my_active_state.boosts.get("atk", 0)
+            atk_eff = est_stat(
+                my_active_state.base_atk, my_active_state.level
+            ) * _boost_multiplier(my_active_state.boosts.get("atk", 0))
+            def_base = est_stat(opp_active_state.base_def, opp_active_state.level)
+            def_eff = (
+                def_base
+                if is_high_crit
+                else def_base * _boost_multiplier(opp_active_state.boosts.get("def", 0))
             )
-            def_eff = float(opp_active_state.base_def) * _boost_multiplier(
-                opp_active_state.boosts.get("def", 0)
-            )
+            if is_self_ko:
+                def_eff = max(def_eff * 0.5, 1.0)
         else:
-            atk_eff = float(my_active_state.base_spa) * _boost_multiplier(
-                my_active_state.boosts.get("spa", 0)
+            atk_eff = est_stat(
+                my_active_state.base_spa, my_active_state.level
+            ) * _boost_multiplier(my_active_state.boosts.get("spa", 0))
+            def_base = est_stat(opp_active_state.base_spd, opp_active_state.level)
+            def_eff = (
+                def_base
+                if is_high_crit
+                else def_base * _boost_multiplier(opp_active_state.boosts.get("spd", 0))
             )
-            def_eff = float(opp_active_state.base_spd) * _boost_multiplier(
-                opp_active_state.boosts.get("spd", 0)
+        lvl = float(my_active_state.level)
+        stab = 1.5 if is_stab else 1.0
+        crit_mult = 1.8 if is_high_crit else 1.0
+        raw_dmg = (
+            (
+                ((2.0 * lvl / 5.0 + 2.0) * float(move.base_power) * (atk_eff / max(def_eff, 1.0)))
+                / 50.0
+                + 2.0
             )
-        raw = (
-            float(move.base_power)
-            * (1.5 if is_stab else 1.0)
+            * stab
             * type_multiplier
-            * (atk_eff / max(def_eff, 1.0))
-            / 300.0
+            * crit_mult
         )
-        expected_damage = min(1.0, max(0.0, float(raw)))
+        expected_damage = raw_dmg / opp_max_hp
+    else:
+        expected_damage = 0.0
+
+    expected_damage = min(1.0, max(0.0, float(expected_damage)))
+    kills_opponent = expected_damage > 0.0 and expected_damage >= float(
+        opp_active_state.hp_fraction
+    )
+    raw_acc = float(move.accuracy)
+    acc = min(1.0, max(0.0, raw_acc / 100.0 if raw_acc > 1.0 else raw_acc))
+    accuracy_weighted_damage = min(
+        1.0,
+        max(
+            0.0,
+            min(expected_damage, max(0.0, float(opp_active_state.hp_fraction))) * acc,
+        ),
+    )
 
     return MoveInfo(
         id=move.id,
@@ -235,6 +307,9 @@ def _extract_move_info(
         is_self_boost=is_self_boost,
         has_priority=has_priority,
         expected_damage=expected_damage,
+        is_self_ko=is_self_ko,
+        kills_opponent=kills_opponent,
+        accuracy_weighted_damage=accuracy_weighted_damage,
     )
 
 
@@ -267,14 +342,34 @@ def extract_battle_state(battle: AbstractBattle) -> BattleState:
         for move in battle.available_moves
     ]
 
-    my_bench: list[BenchPokemonState] = []
+    opp_spe = _effective_speed(opp_active_state)
+
+    available_switches = list(battle.available_switches)
+    available_switch_ids = {id(p) for p in available_switches}
+    ordered_bench: list[Pokemon] = list(available_switches)
     for bench_pokemon in battle.team.values():
-        if bench_pokemon is my_active:
+        if bench_pokemon is my_active or id(bench_pokemon) in available_switch_ids:
             continue
+        ordered_bench.append(bench_pokemon)
+
+    my_bench: list[BenchPokemonState] = []
+    for bench_pokemon in ordered_bench:
         offensive_mult, defensive_mult = compute_bench_multipliers(
             bench_pokemon,
             opponent_active,
         )
+        bench_base_spe = int((bench_pokemon.base_stats or {}).get("spe", 0))
+        bench_level = _extract_level(bench_pokemon)
+        bench_spe = est_stat(bench_base_spe, bench_level) * (
+            0.25 if bench_pokemon.status == Status.PAR else 1.0
+        )
+        if bench_spe > opp_spe:
+            bench_outspeeds = 1.0
+        elif bench_spe < opp_spe:
+            bench_outspeeds = 0.0
+        else:
+            bench_outspeeds = 0.5
+
         my_bench.append(
             BenchPokemonState(
                 species=bench_pokemon.species,
@@ -284,7 +379,10 @@ def extract_battle_state(battle: AbstractBattle) -> BattleState:
                 fainted=bool(bench_pokemon.fainted),
                 offensive_multiplier=float(offensive_mult),
                 defensive_multiplier=float(defensive_mult),
-                can_switch=bench_pokemon in battle.available_switches,
+                can_switch=id(bench_pokemon) in available_switch_ids,
+                bench_outspeeds=bench_outspeeds,
+                is_incapacitated=bench_pokemon.status in (Status.SLP, Status.FRZ),
+                is_paralyzed=bench_pokemon.status == Status.PAR,
             )
         )
 
@@ -305,7 +403,6 @@ def extract_battle_state(battle: AbstractBattle) -> BattleState:
     )
 
     my_spe = _effective_speed(my_active_state)
-    opp_spe = _effective_speed(opp_active_state)
     if my_spe > opp_spe:
         outspeeds = 1.0
     elif my_spe < opp_spe:
