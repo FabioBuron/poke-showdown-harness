@@ -450,6 +450,165 @@ class TrainPPOScriptTests(unittest.TestCase):
             self.assertIn("Episode 25/60 | recent_wr=60.0% | total_wr=60.0%", output)
             self.assertIn("Episode 50/60 | recent_wr=80.0% | total_wr=80.0%", output)
 
+    def test_concurrent_battles_buffer_contiguous_trajectories(self) -> None:
+        from poke_env import AccountConfiguration, LocalhostServerConfiguration
+
+        model = ActorCriticNet(hidden_sizes=(32,))
+        trainer = PPOTrainer(model, config=PPOConfig(lr=3e-4), device="cpu")
+        buf = RolloutBuffer()
+        player = self.train_ppo.PPOTrainingPlayer(
+            trainer=trainer,
+            buffer=buf,
+            rollout_steps=512,
+            total_episodes=10,
+            log_interval=10,
+            save_every=0,
+            initial_lr=3e-4,
+            min_lr=3e-5,
+            battle_format="gen1randombattle",
+            server_configuration=LocalhostServerConfiguration,
+            account_configuration=AccountConfiguration("TestConc", None),
+            start_listening=False,
+        )
+
+        def fake_extract(battle: SimpleNamespace) -> BattleState:
+            return _make_state(
+                my_hp=1.0 - 0.1 * battle.turn,
+                opp_hp=1.0 - 0.15 * battle.turn,
+                turn=battle.turn,
+            )
+
+        def fake_encode(state: BattleState) -> np.ndarray:
+            arr = np.zeros(FEATURE_DIM, dtype=np.float32)
+            arr[0] = float(state.turn)
+            return arr
+
+        def fake_mask(battle: SimpleNamespace) -> list[bool]:
+            mask = [False] * ACTION_SPACE_SIZE
+            # Distinct legal action per battle so action indices also identify the battle.
+            mask[0 if battle.battle_tag == "battle-1" else 1] = True
+            return mask
+
+        b1_t1 = SimpleNamespace(battle_tag="battle-1", turn=1, won=None)
+        b2_t1 = SimpleNamespace(battle_tag="battle-2", turn=1, won=None)
+        b1_t2 = SimpleNamespace(battle_tag="battle-1", turn=2, won=None)
+        b2_t2 = SimpleNamespace(battle_tag="battle-2", turn=2, won=None)
+        b1_t3 = SimpleNamespace(battle_tag="battle-1", turn=3, won=None)
+        b1_end = SimpleNamespace(battle_tag="battle-1", turn=3, won=True)
+        b2_t3 = SimpleNamespace(battle_tag="battle-2", turn=3, won=None)
+        b2_t4 = SimpleNamespace(battle_tag="battle-2", turn=4, won=None)
+        b2_end = SimpleNamespace(battle_tag="battle-2", turn=4, won=False)
+
+        # Encode battle marker into obs[1] via turn-tagged state:
+        # We can distinguish battles by wrapping encode_battle_state with the battle tag
+        # or using distinct turn offsets (battle-1: turns 1,2,3; battle-2: turns 101,102,103,104).
+        b2_t1.turn = 101
+        b2_t2.turn = 102
+        b2_t3.turn = 103
+        b2_t4.turn = 104
+        b2_end.turn = 104
+
+        with (
+            patch.object(self.train_ppo, "extract_battle_state", side_effect=fake_extract),
+            patch.object(self.train_ppo, "_extract_final_battle_state", side_effect=fake_extract),
+            patch.object(self.train_ppo, "encode_battle_state", side_effect=fake_encode),
+            patch.object(self.train_ppo, "get_action_mask", side_effect=fake_mask),
+            patch.object(
+                self.train_ppo,
+                "action_index_to_order",
+                side_effect=lambda battle, idx: f"{battle.battle_tag}:{idx}",
+            ),
+            patch("poke_env.player.Player._battle_finished_callback", return_value=None),
+            redirect_stdout(io.StringIO()),
+        ):
+            # Interleave battle-1 and battle-2 turns
+            player.choose_move(b1_t1)
+            player.choose_move(b2_t1)
+            player.choose_move(b1_t2)
+            player.choose_move(b2_t2)
+            player.choose_move(b1_t3)
+
+            # Buffer must remain empty until a battle finishes
+            self.assertEqual(len(buf), 0)
+
+            # Finish battle-1 (won=True)
+            player._battle_finished_callback(b1_end)
+            self.assertEqual(len(buf), 3)
+            self.assertEqual([obs[0] for obs in buf._obs], [1.0, 2.0, 3.0])
+            self.assertEqual(buf._actions, [0, 0, 0])
+            self.assertEqual(buf._dones, [False, False, True])
+
+            # Play another turn of battle-2, buffer still only has battle-1
+            player.choose_move(b2_t3)
+            player.choose_move(b2_t4)
+            self.assertEqual(len(buf), 3)
+
+            # Finish battle-2 (won=False)
+            player._battle_finished_callback(b2_end)
+            self.assertEqual(len(buf), 7)
+            self.assertEqual(
+                [obs[0] for obs in buf._obs],
+                [1.0, 2.0, 3.0, 101.0, 102.0, 103.0, 104.0],
+            )
+            self.assertEqual(buf._actions, [0, 0, 0, 1, 1, 1, 1])
+            self.assertEqual(
+                buf._dones,
+                [False, False, True, False, False, False, True],
+            )
+
+    def test_compute_linear_lr_and_run_update_annealing(self) -> None:
+        from poke_env import AccountConfiguration, LocalhostServerConfiguration
+
+        fn = self.train_ppo.compute_linear_lr
+        self.assertAlmostEqual(fn(3e-4, 3e-5, 0, 100), 3e-4)
+        self.assertAlmostEqual(fn(3e-4, 3e-5, 50, 100), (3e-4 + 3e-5) / 2.0)
+        self.assertAlmostEqual(fn(3e-4, 3e-5, 100, 100), 3e-5)
+        self.assertAlmostEqual(fn(3e-4, 3e-5, 150, 100), 3e-5)
+        self.assertAlmostEqual(fn(3e-4, 3e-5, -10, 100), 3e-4)
+
+        model = ActorCriticNet(hidden_sizes=(32,))
+        trainer = PPOTrainer(model, config=PPOConfig(lr=3e-4), device="cpu")
+        buf = RolloutBuffer()
+        player = self.train_ppo.PPOTrainingPlayer(
+            trainer=trainer,
+            buffer=buf,
+            rollout_steps=512,
+            total_episodes=100,
+            initial_lr=3e-4,
+            min_lr=1e-4,
+            battle_format="gen1randombattle",
+            server_configuration=LocalhostServerConfiguration,
+            account_configuration=AccountConfiguration("TestLR", None),
+            start_listening=False,
+        )
+        player.episodes_finished = 50
+        player._run_update(last_value=0.0)
+        self.assertAlmostEqual(trainer.optimizer.param_groups[0]["lr"], 2e-4)
+        self.assertAlmostEqual(player.current_lr, 2e-4)
+
+    def test_parse_args_concurrent_and_lr_flags(self) -> None:
+        defaults = self.train_ppo.parse_args([])
+        self.assertEqual(defaults.max_concurrent, 8)
+        self.assertAlmostEqual(defaults.lr, 3e-4)
+        self.assertAlmostEqual(defaults.min_lr, 3e-5)
+
+        custom = self.train_ppo.parse_args(
+            ["--max-concurrent", "4", "--lr", "2e-4", "--min-lr", "1e-5"]
+        )
+        self.assertEqual(custom.max_concurrent, 4)
+        self.assertAlmostEqual(custom.lr, 2e-4)
+        self.assertAlmostEqual(custom.min_lr, 1e-5)
+
+        for bad_argv in (
+            ["--max-concurrent", "0"],
+            ["--lr", "0"],
+            ["--lr", "-1e-4"],
+            ["--min-lr", "-1e-5"],
+            ["--lr", "1e-4", "--min-lr", "2e-4"],
+        ):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.train_ppo.parse_args(bad_argv)
+
 
 if __name__ == "__main__":
     unittest.main()

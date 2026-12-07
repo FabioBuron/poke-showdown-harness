@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+import time
 import uuid
 from collections import deque
 from pathlib import Path
@@ -44,6 +45,27 @@ PendingTransition = tuple[
     float,
     BattleState,
 ]
+
+CompletedTransition = tuple[
+    np.ndarray,
+    np.ndarray,
+    int,
+    float,
+    float,
+    float,
+    bool,
+]
+
+
+def compute_linear_lr(
+    initial_lr: float,
+    min_lr: float,
+    completed_episodes: int,
+    total_episodes: int,
+) -> float:
+    """Compute linearly annealed learning rate clamped to [min_lr, initial_lr]."""
+    progress = min(1.0, max(0.0, completed_episodes / max(1, total_episodes)))
+    return initial_lr + progress * (min_lr - initial_lr)
 
 
 def _parse_hidden_sizes(raw: str) -> tuple[int, ...]:
@@ -164,6 +186,8 @@ class PPOTrainingPlayer(Player):
         log_interval: int = 10,
         save_path: str | Path | None = None,
         save_every: int = 50,
+        initial_lr: float | None = None,
+        min_lr: float | None = None,
         **kwargs: Any,
     ) -> None:
         self.trainer = trainer
@@ -173,7 +197,14 @@ class PPOTrainingPlayer(Player):
         self.log_interval = max(1, log_interval)
         self.save_path = Path(save_path) if save_path is not None else None
         self.save_every = save_every
+        self.initial_lr = float(
+            trainer.config.lr if initial_lr is None else initial_lr
+        )
+        self.min_lr = float(self.initial_lr if min_lr is None else min_lr)
+        self.current_lr = self.initial_lr
+        self._start_time = time.monotonic()
         self._pending: dict[str, PendingTransition] = {}
+        self._trajectories: dict[str, list[CompletedTransition]] = {}
         self.episodes_finished = 0
         self.updates_completed = 0
         self.total_wins: int = 0
@@ -186,7 +217,20 @@ class PPOTrainingPlayer(Player):
         }
         super().__init__(**kwargs)
 
+    def _apply_linear_lr(self) -> float:
+        lr = compute_linear_lr(
+            self.initial_lr,
+            self.min_lr,
+            self.episodes_finished,
+            self.total_episodes,
+        )
+        for param_group in self.trainer.optimizer.param_groups:
+            param_group["lr"] = lr
+        self.current_lr = lr
+        return lr
+
     def _run_update(self, last_value: float) -> dict[str, float]:
+        self._apply_linear_lr()
         metrics = self.trainer.update(self.buffer, last_value=last_value)
         self.buffer.clear()
         self.last_metrics = metrics
@@ -214,18 +258,18 @@ class PPOTrainingPlayer(Player):
         mask = np.asarray(get_action_mask(battle), dtype=bool)
         shaping_weight = self.trainer.config.shaping_weight
 
-        if not mask.any():
-            pending = self._pending.pop(battle.battle_tag, None)
-            if pending is not None:
-                prev_obs, prev_mask, prev_action, prev_log_prob, prev_value, prev_state = pending
-                reward = compute_turn_reward(
-                    prev_state,
-                    curr_state,
-                    battle_finished=False,
-                    won=None,
-                    shaping_weight=shaping_weight,
-                )
-                self.buffer.add(
+        pending = self._pending.pop(battle.battle_tag, None)
+        if pending is not None:
+            prev_obs, prev_mask, prev_action, prev_log_prob, prev_value, prev_state = pending
+            reward = compute_turn_reward(
+                prev_state,
+                curr_state,
+                battle_finished=False,
+                won=None,
+                shaping_weight=shaping_weight,
+            )
+            self._trajectories.setdefault(battle.battle_tag, []).append(
+                (
                     prev_obs,
                     prev_mask,
                     prev_action,
@@ -234,9 +278,9 @@ class PPOTrainingPlayer(Player):
                     prev_value,
                     False,
                 )
-                if len(self.buffer) >= self.rollout_steps:
-                    bootstrap_value = self._estimate_value(obs)
-                    self._run_update(last_value=bootstrap_value)
+            )
+
+        if not mask.any():
             return self.choose_random_move(battle)
 
         self.trainer.model.eval()
@@ -254,28 +298,6 @@ class PPOTrainingPlayer(Player):
         action_idx = int(action_t.item())
         log_prob = float(log_prob_t.item())
         value = float(value_t.item())
-
-        pending = self._pending.pop(battle.battle_tag, None)
-        if pending is not None:
-            prev_obs, prev_mask, prev_action, prev_log_prob, prev_value, prev_state = pending
-            reward = compute_turn_reward(
-                prev_state,
-                curr_state,
-                battle_finished=False,
-                won=None,
-                shaping_weight=shaping_weight,
-            )
-            self.buffer.add(
-                prev_obs,
-                prev_mask,
-                prev_action,
-                prev_log_prob,
-                reward,
-                prev_value,
-                False,
-            )
-            if len(self.buffer) >= self.rollout_steps:
-                self._run_update(last_value=value)
 
         self._pending[battle.battle_tag] = (
             obs,
@@ -296,6 +318,7 @@ class PPOTrainingPlayer(Player):
             self.total_wins += 1
 
         pending = self._pending.pop(battle.battle_tag, None)
+        traj = self._trajectories.pop(battle.battle_tag, [])
         if pending is not None:
             prev_obs, prev_mask, prev_action, prev_log_prob, prev_value, prev_state = pending
             final_state = _extract_final_battle_state(battle)
@@ -306,17 +329,35 @@ class PPOTrainingPlayer(Player):
                 won=battle.won,
                 shaping_weight=self.trainer.config.shaping_weight,
             )
-            self.buffer.add(
-                prev_obs,
-                prev_mask,
-                prev_action,
-                prev_log_prob,
-                reward,
-                prev_value,
+            traj.append(
+                (
+                    prev_obs,
+                    prev_mask,
+                    prev_action,
+                    prev_log_prob,
+                    reward,
+                    prev_value,
+                    True,
+                )
+            )
+        elif traj and not traj[-1][6]:
+            last_obs, last_mask, last_action, last_log_prob, last_reward, last_value, _ = traj[-1]
+            terminal_bonus = 1.0 if battle.won is True else (-1.0 if battle.won is False else 0.0)
+            traj[-1] = (
+                last_obs,
+                last_mask,
+                last_action,
+                last_log_prob,
+                float(last_reward + terminal_bonus),
+                last_value,
                 True,
             )
-            if len(self.buffer) >= self.rollout_steps:
-                self._run_update(last_value=0.0)
+
+        for step in traj:
+            self.buffer.add(*step)
+
+        if len(self.buffer) >= self.rollout_steps:
+            self._run_update(last_value=0.0)
 
         saved_milestone = (
             self.save_every > 0
@@ -338,6 +379,7 @@ class PPOTrainingPlayer(Player):
                 else 0.0
             )
             total_wr = self.total_wins / self.episodes_finished
+            elapsed = time.monotonic() - self._start_time
             print(
                 f"Episode {self.episodes_finished}/{self.total_episodes} | "
                 f"recent_wr={recent_wr * 100:.1f}% | "
@@ -345,7 +387,9 @@ class PPOTrainingPlayer(Player):
                 f"policy_loss={self.last_metrics['policy_loss']:.4f} | "
                 f"value_loss={self.last_metrics['value_loss']:.4f} | "
                 f"entropy={self.last_metrics['entropy']:.4f} | "
-                f"updates={self.updates_completed}",
+                f"lr={self.current_lr:.2e} | "
+                f"updates={self.updates_completed} | "
+                f"elapsed={elapsed:.1f}s",
                 flush=True,
             )
             if saved_milestone:
@@ -407,7 +451,7 @@ async def run_training(args: argparse.Namespace) -> None:
     """Run online PPO training against the selected Showdown opponent."""
     hidden_sizes = _parse_hidden_sizes(args.hidden_sizes)
     model = build_or_load_model(hidden_sizes, init_from=args.init_from, device="cpu")
-    config = PPOConfig(shaping_weight=args.shaping_weight)
+    config = PPOConfig(lr=args.lr, shaping_weight=args.shaping_weight)
     trainer = PPOTrainer(model=model, config=config, device="cpu")
     buffer = RolloutBuffer()
 
@@ -421,8 +465,13 @@ async def run_training(args: argparse.Namespace) -> None:
         battle_format=DEFAULT_BATTLE_FORMAT,
         server_configuration=server_config,
         account_configuration=opponent_account,
+        max_concurrent_battles=args.max_concurrent,
     )
-    log_interval = 1 if args.episodes <= 10 else 10
+    log_interval = (
+        1
+        if args.episodes <= 10
+        else (min(50, args.save_every) if args.save_every > 0 else 50)
+    )
     player = PPOTrainingPlayer(
         trainer=trainer,
         buffer=buffer,
@@ -431,9 +480,12 @@ async def run_training(args: argparse.Namespace) -> None:
         log_interval=log_interval,
         save_path=args.save_path,
         save_every=args.save_every,
+        initial_lr=args.lr,
+        min_lr=args.min_lr,
         battle_format=DEFAULT_BATTLE_FORMAT,
         server_configuration=server_config,
         account_configuration=trainer_account,
+        max_concurrent_battles=args.max_concurrent,
     )
 
     try:
@@ -523,6 +575,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Save a periodic checkpoint every N episodes (0 disables periodic saves; default: 50).",
     )
     parser.add_argument(
+        "--max-concurrent",
+        type=int,
+        default=8,
+        help="Maximum concurrent Showdown battles during training (default: 8).",
+    )
+    parser.add_argument(
+        "--lr",
+        type=float,
+        default=3e-4,
+        help="Initial PPO learning rate (default: 3e-4).",
+    )
+    parser.add_argument(
+        "--min-lr",
+        type=float,
+        default=3e-5,
+        help="Minimum PPO learning rate for linear annealing (default: 3e-5).",
+    )
+    parser.add_argument(
         "--port",
         type=str,
         default=os.environ.get("SHOWDOWN_PORT", "8001"),
@@ -535,6 +605,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--rollout-steps must be a positive integer.")
     if args.save_every < 0:
         parser.error("--save-every must be a non-negative integer.")
+    if args.max_concurrent < 1:
+        parser.error("--max-concurrent must be >= 1.")
+    if args.lr <= 0:
+        parser.error("--lr must be > 0.")
+    if args.min_lr < 0 or args.min_lr > args.lr:
+        parser.error("--min-lr must be >= 0 and <= --lr.")
     _parse_hidden_sizes(args.hidden_sizes)
     return args
 
