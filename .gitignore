@@ -15,6 +15,7 @@ dist/
 *.duckdb
 *.duckdb.wal
 *.duckdb.tmp
+data/*.duckdb*
 
 # Environment variables
 .env
