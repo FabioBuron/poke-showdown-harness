@@ -9,22 +9,31 @@ from poke_env.battle import Battle, Move, Pokemon, Status
 
 from poke_harness.core.features import (
     ACTIVE_FEATURE_DIM,
+    ACTIVE_VOLATILE_DIM,
     BENCH_FEATURE_DIM,
     BOOST_ORDER,
+    CONTEXT_DIM,
     FEATURE_DIM,
+    FEATURE_DIM_V2,
     GLOBAL_FEATURE_DIM,
     MOVE_FEATURE_DIM,
     MY_ACTIVE_MATCHUP_DIM,
     NUM_BENCH_SLOTS,
     NUM_MOVE_SLOTS,
+    NUM_OPP_BENCH_SLOTS,
+    OPP_BENCH_FEATURE_DIM,
+    OPP_THREAT_DIM,
     STATUS_ORDER,
     encode_battle_state,
+    encode_battle_state_for_dim,
+    encode_battle_state_v2,
 )
 from poke_harness.core.state import (
     ActivePokemonState,
     BattleState,
     BenchPokemonState,
     MoveInfo,
+    OpponentBenchPokemonState,
     extract_battle_state,
 )
 
@@ -92,7 +101,8 @@ def _make_bench(
 
 class TestEncodeBattleState(unittest.TestCase):
     def test_dtype_and_shape(self) -> None:
-        self.assertEqual(FEATURE_DIM, 156)
+        self.assertEqual(FEATURE_DIM, 233)
+        self.assertEqual(FEATURE_DIM_V2, 156)
         state = BattleState(
             turn=1,
             my_active=_make_active(),
@@ -133,16 +143,19 @@ class TestEncodeBattleState(unittest.TestCase):
         self.assertEqual(full_vec.shape, (FEATURE_DIM,))
         self.assertEqual(sparse_vec.shape, (FEATURE_DIM,))
 
-        moves_start = GLOBAL_FEATURE_DIM + 2 * ACTIVE_FEATURE_DIM + MY_ACTIVE_MATCHUP_DIM
+        moves_start = CONTEXT_DIM
         bench_start = moves_start + NUM_MOVE_SLOTS * MOVE_FEATURE_DIM
+        opp_bench_start = bench_start + NUM_BENCH_SLOTS * BENCH_FEATURE_DIM
 
         # Move slots 1..3 must be exact zeros in sparse_state.
         padded_moves = sparse_vec[moves_start + MOVE_FEATURE_DIM : bench_start]
         self.assertTrue(np.all(padded_moves == 0.0))
 
-        # All 5 bench slots must be exact zeros in sparse_state.
-        padded_bench = sparse_vec[bench_start:]
+        # All 5 bench slots and 5 opp bench slots must be exact zeros in sparse_state.
+        padded_bench = sparse_vec[bench_start:opp_bench_start]
         self.assertTrue(np.all(padded_bench == 0.0))
+        padded_opp_bench = sparse_vec[opp_bench_start:]
+        self.assertTrue(np.all(padded_opp_bench == 0.0))
 
     def test_extreme_and_non_finite_values_stay_finite_and_in_unit_interval(self) -> None:
         nan_val = float("nan")
@@ -249,7 +262,14 @@ class TestEncodeBattleState(unittest.TestCase):
         self.assertAlmostEqual(float(v_alt[psn_idx]), 1.0)  # tox -> PSN
 
         # Opponent active status: SLP
-        opp_status_start = GLOBAL_FEATURE_DIM + ACTIVE_FEATURE_DIM + MY_ACTIVE_MATCHUP_DIM + 2
+        opp_active_start = (
+            GLOBAL_FEATURE_DIM
+            + ACTIVE_FEATURE_DIM
+            + MY_ACTIVE_MATCHUP_DIM
+            + ACTIVE_VOLATILE_DIM
+            + OPP_THREAT_DIM
+        )
+        opp_status_start = opp_active_start + 2
         slp_idx = opp_status_start + STATUS_ORDER.index("SLP")
         self.assertAlmostEqual(float(v_base[slp_idx]), 1.0)
 
@@ -263,15 +283,13 @@ class TestEncodeBattleState(unittest.TestCase):
         self.assertAlmostEqual(float(v_alt[spe_idx]), 0.0)
 
         # Opponent def boost
-        opp_boost_start = (
-            GLOBAL_FEATURE_DIM + ACTIVE_FEATURE_DIM + MY_ACTIVE_MATCHUP_DIM + 2 + len(STATUS_ORDER)
-        )
+        opp_boost_start = opp_active_start + 2 + len(STATUS_ORDER)
         opp_def_idx = opp_boost_start + BOOST_ORDER.index("def")
         self.assertAlmostEqual(float(v_base[opp_def_idx]), 0.0)
         self.assertAlmostEqual(float(v_alt[opp_def_idx]), 1.0)
 
         # Move 0 type_multiplier at moves_start + 3, accuracy at moves_start + 2
-        moves_start = GLOBAL_FEATURE_DIM + 2 * ACTIVE_FEATURE_DIM + MY_ACTIVE_MATCHUP_DIM
+        moves_start = CONTEXT_DIM
         self.assertAlmostEqual(float(v_base[moves_start + 2]), 1.0)
         self.assertAlmostEqual(float(v_base[moves_start + 3]), 0.5 / 4.0)
         self.assertAlmostEqual(float(v_alt[moves_start + 3]), 1.0)
@@ -313,7 +331,7 @@ class TestEncodeBattleState(unittest.TestCase):
         self.assertTrue(bool(np.all((vec >= 0.0) & (vec <= 1.0))))
 
         # Thunderbolt (Electric) vs Gyarados (Water/Flying) -> 4x -> 1.0
-        moves_start = GLOBAL_FEATURE_DIM + 2 * ACTIVE_FEATURE_DIM + MY_ACTIVE_MATCHUP_DIM
+        moves_start = CONTEXT_DIM
         self.assertAlmostEqual(float(vec[moves_start]), 1.0)
         self.assertAlmostEqual(float(vec[moves_start + 3]), 1.0)
         self.assertAlmostEqual(float(vec[moves_start + 4]), 1.0)  # STAB
@@ -341,7 +359,7 @@ class TestEncodeBattleState(unittest.TestCase):
             battle._opponent_team = {"p2: Snorlax": opp_active}
             return encode_battle_state(extract_battle_state(battle))
 
-        moves_start = GLOBAL_FEATURE_DIM + 2 * ACTIVE_FEATURE_DIM + MY_ACTIVE_MATCHUP_DIM
+        moves_start = CONTEXT_DIM
         v_sleep = _vec_for_move("sleeppowder")
         v_rest = _vec_for_move("rest")
         v_twave = _vec_for_move("thunderwave")
@@ -400,15 +418,102 @@ class TestEncodeBattleState(unittest.TestCase):
         )
         vec = encode_battle_state(state)
         self.assertAlmostEqual(float(vec[GLOBAL_FEATURE_DIM + 17]), 0.74, places=6)
-        opp_level_idx = GLOBAL_FEATURE_DIM + ACTIVE_FEATURE_DIM + MY_ACTIVE_MATCHUP_DIM + 17
+        opp_level_idx = (
+            GLOBAL_FEATURE_DIM
+            + ACTIVE_FEATURE_DIM
+            + MY_ACTIVE_MATCHUP_DIM
+            + ACTIVE_VOLATILE_DIM
+            + OPP_THREAT_DIM
+            + 17
+        )
         self.assertAlmostEqual(float(vec[opp_level_idx]), 0.68, places=6)
 
-        moves_start = GLOBAL_FEATURE_DIM + 2 * ACTIVE_FEATURE_DIM + MY_ACTIVE_MATCHUP_DIM
+        moves_start = CONTEXT_DIM
         self.assertEqual(float(vec[moves_start + 15]), 1.0)
         self.assertEqual(float(vec[moves_start + 16]), 1.0)
         self.assertAlmostEqual(float(vec[moves_start + 17]), 0.72, places=6)
+        self.assertAlmostEqual(float(vec[moves_start + 18]), 1.0, places=6)
 
         bench_start = moves_start + NUM_MOVE_SLOTS * MOVE_FEATURE_DIM
         self.assertEqual(float(vec[bench_start + 5]), 1.0)
         self.assertEqual(float(vec[bench_start + 6]), 1.0)
         self.assertEqual(float(vec[bench_start + 7]), 0.0)
+        self.assertEqual(float(vec[bench_start + 8]), 0.0)
+
+    def test_v2_encoder_and_for_dim_dispatcher(self) -> None:
+        my_act = _make_active()
+        my_act = my_act.model_copy(update={"has_reflect": True, "has_substitute": True})
+        opp_act = _make_active("chansey")
+        opp_act = opp_act.model_copy(update={"has_light_screen": True})
+        mv = _make_move().model_copy(update={"pp_fraction": 0.5})
+        state = BattleState(
+            turn=10,
+            my_active=my_act,
+            my_moves=[mv],
+            my_bench=[_make_bench()],
+            opponent_active=opp_act,
+            opponent_remaining_pokemon=4,
+            force_switch=False,
+            opponent_has_freeze=True,
+            opp_unrevealed_count=3,
+            opp_max_expected_damage=0.65,
+            opp_can_ko_me=False,
+            opp_has_revealed_recovery=True,
+            opp_has_revealed_status=True,
+            opponent_bench=[
+                OpponentBenchPokemonState(
+                    species="starmie",
+                    hp_fraction=0.75,
+                    is_fainted=False,
+                    is_incapacitated=False,
+                    is_paralyzed=True,
+                    level=74,
+                    base_speed=115,
+                    base_hp=60,
+                    offensive_vs_my_active=2.0,
+                    defensive_vs_my_active=0.5,
+                )
+            ],
+        )
+
+        v2 = encode_battle_state_v2(state)
+        self.assertEqual(v2.dtype, np.float32)
+        self.assertEqual(v2.shape, (FEATURE_DIM_V2,))
+        self.assertTrue(bool(np.all(np.isfinite(v2))))
+        self.assertTrue(bool(np.all((v2 >= 0.0) & (v2 <= 1.0))))
+
+        v2_dispatch = encode_battle_state_for_dim(state, FEATURE_DIM_V2)
+        self.assertTrue(np.array_equal(v2, v2_dispatch))
+
+        v3 = encode_battle_state(state)
+        v3_dispatch = encode_battle_state_for_dim(state, FEATURE_DIM)
+        self.assertTrue(np.array_equal(v3, v3_dispatch))
+
+        with self.assertRaises(ValueError):
+            encode_battle_state_for_dim(state, 999)
+
+        # Verify v3 new feature slots
+        self.assertEqual(float(v3[6]), 1.0)
+        self.assertAlmostEqual(float(v3[7]), 0.5, places=6)
+        my_vol_start = GLOBAL_FEATURE_DIM + ACTIVE_FEATURE_DIM + MY_ACTIVE_MATCHUP_DIM
+        self.assertEqual(float(v3[my_vol_start + 0]), 1.0)  # has_substitute
+        self.assertEqual(float(v3[my_vol_start + 4]), 1.0)  # has_reflect
+        opp_threat_start = my_vol_start + ACTIVE_VOLATILE_DIM
+        self.assertAlmostEqual(float(v3[opp_threat_start + 0]), 0.65, places=6)
+        self.assertEqual(float(v3[opp_threat_start + 1]), 0.0)
+        self.assertEqual(float(v3[opp_threat_start + 2]), 1.0)
+        self.assertEqual(float(v3[opp_threat_start + 3]), 1.0)
+
+        moves_start = CONTEXT_DIM
+        self.assertAlmostEqual(float(v3[moves_start + 18]), 0.5, places=6)
+
+        opp_bench_start = (
+            CONTEXT_DIM
+            + NUM_MOVE_SLOTS * MOVE_FEATURE_DIM
+            + NUM_BENCH_SLOTS * BENCH_FEATURE_DIM
+        )
+        self.assertEqual(float(v3[opp_bench_start + 0]), 1.0)  # exists
+        self.assertAlmostEqual(float(v3[opp_bench_start + 1]), 0.75, places=6)
+        self.assertEqual(float(v3[opp_bench_start + 4]), 1.0)  # is_paralyzed
+        self.assertAlmostEqual(float(v3[opp_bench_start + 8]), 0.5, places=6)  # 2.0/4.0
+        self.assertAlmostEqual(float(v3[opp_bench_start + 9]), 0.125, places=6)  # 0.5/4.0

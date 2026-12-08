@@ -8,7 +8,7 @@ from typing import Any
 import torch
 
 from poke_harness.agents.nn_model import load_checkpoint
-from poke_harness.core.features import encode_battle_state
+from poke_harness.core.features import encode_battle_state_for_dim
 from poke_harness.core.harness import AgentDecision, HarnessPlayer
 from poke_harness.core.state import BattleState
 from poke_harness.core.storage import MetricsStore
@@ -43,7 +43,7 @@ class NNHarnessPlayer(HarnessPlayer):
         if not legal_action_ids or not any(action_mask):
             return AgentDecision(action_id=None, used_fallback=True)
 
-        obs = encode_battle_state(state)
+        obs = encode_battle_state_for_dim(state, self.model.feature_dim)
         obs_tensor = torch.as_tensor(obs, dtype=torch.float32, device=self.device).unsqueeze(0)
         mask_tensor = torch.as_tensor(action_mask, dtype=torch.bool, device=self.device).unsqueeze(0)
 

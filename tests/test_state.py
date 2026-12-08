@@ -4,7 +4,7 @@ import logging
 import unittest
 from types import SimpleNamespace
 
-from poke_env.battle import Battle, Move, Pokemon, PokemonType, Status
+from poke_env.battle import Battle, Effect, Move, Pokemon, PokemonType, SideCondition, Status
 
 from poke_harness.core.actions import action_index_to_order, get_action_mask
 from poke_harness.core.state import (
@@ -530,6 +530,144 @@ class TestExtractBattleState(unittest.TestCase):
         self.assertEqual(state.my_bench[2].bench_outspeeds, 0.0)  # Paralyzed Starmie 115*0.25 < 120
         self.assertTrue(state.my_bench[2].is_paralyzed)
         self.assertFalse(state.my_bench[2].is_incapacitated)
+
+    def test_v3_perception_volatiles_screens_burn_threat_pp_and_opp_bench(self) -> None:
+        # 1. Volatiles, screens, burn, high-crit ignoring screens, PP fraction
+        tauros = _make_gen1_pokemon(
+            "tauros",
+            move_ids=["bodyslam", "slash"],
+            hp="100/100",
+            active=True,
+            status=Status.BRN,
+        )
+        tauros._effects = {Effect.SUBSTITUTE: 1, Effect.CONFUSION: 1}
+        bodyslam = tauros.moves["bodyslam"]
+        bodyslam._current_pp = bodyslam.max_pp // 2
+
+        chansey = _make_gen1_pokemon(
+            "chansey",
+            move_ids=["icebeam", "softboiled", "thunderwave"],
+            hp="100/100",
+            active=True,
+        )
+        chansey._effects = {Effect.LEECH_SEED: 1, Effect.WRAP: 1}
+
+        snorlax_opp = _make_gen1_pokemon(
+            "snorlax",
+            move_ids=["bodyslam"],
+            hp="70/100",
+            status=Status.FRZ,
+        )
+        fainted_opp = _make_gen1_pokemon(
+            "golem",
+            hp="0/100",
+            status=Status.FNT,
+        )
+
+        bench_brn = _make_gen1_pokemon("lapras", hp="80/100", status=Status.BRN)
+
+        battle = SimpleNamespace(
+            battle_tag="battle-gen1randombattle-v3",
+            turn=12,
+            active_pokemon=tauros,
+            opponent_active_pokemon=chansey,
+            available_moves=[bodyslam, tauros.moves["slash"]],
+            available_switches=[bench_brn],
+            team={"p1: Tauros": tauros, "p1: Lapras": bench_brn},
+            opponent_team={
+                "p2: Chansey": chansey,
+                "p2: Golem": fainted_opp,
+                "p2: Snorlax": snorlax_opp,
+            },
+            side_conditions={SideCondition.LIGHT_SCREEN: 1},
+            opponent_side_conditions={SideCondition.REFLECT: 1},
+            force_switch=False,
+            max_team_size=6,
+        )
+
+        state = extract_battle_state(battle)
+
+        # Global flags
+        self.assertTrue(state.opponent_has_freeze)
+        self.assertEqual(state.opp_unrevealed_count, 3)
+
+        # Volatiles & screens
+        self.assertTrue(state.my_active.has_substitute)
+        self.assertTrue(state.my_active.is_confused)
+        self.assertTrue(state.my_active.has_light_screen)
+        self.assertFalse(state.my_active.has_reflect)
+        self.assertTrue(state.opponent_active.has_leech_seed)
+        self.assertTrue(state.opponent_active.is_trapped)
+        self.assertTrue(state.opponent_active.has_reflect)
+
+        # Move PP fraction
+        self.assertAlmostEqual(state.my_moves[0].pp_fraction, 0.5, places=6)
+        self.assertEqual(state.my_bench[0].is_burned_or_poisoned, True)
+
+        # Burn + Reflect halves physical damage vs unburned/no-Reflect; Slash ignores Reflect
+        tauros_clean = _make_gen1_pokemon(
+            "tauros", move_ids=["bodyslam", "slash"], hp="100/100", active=True
+        )
+        battle_clean = SimpleNamespace(
+            battle_tag="battle-gen1randombattle-v3-clean",
+            turn=12,
+            active_pokemon=tauros_clean,
+            opponent_active_pokemon=chansey,
+            available_moves=[tauros_clean.moves["bodyslam"], tauros_clean.moves["slash"]],
+            available_switches=[],
+            team={"p1: Tauros": tauros_clean},
+            opponent_team={"p2: Chansey": chansey},
+            side_conditions={},
+            opponent_side_conditions={},
+            force_switch=False,
+            max_team_size=6,
+        )
+        clean_state = extract_battle_state(battle_clean)
+        # Body Slam with burn + Reflect must be much weaker than clean Body Slam
+        self.assertLess(
+            state.my_moves[0].expected_damage,
+            clean_state.my_moves[0].expected_damage * 0.35,
+        )
+        # Slash ignores Reflect (only affected by burn: ~0.5x)
+        self.assertAlmostEqual(
+            state.my_moves[1].expected_damage,
+            clean_state.my_moves[1].expected_damage * 0.5,
+            delta=0.03,
+        )
+
+        # Opponent threat: Chansey has icebeam, softboiled, thunderwave (< 4 moves -> also conservative STAB)
+        self.assertGreater(state.opp_max_expected_damage, 0.0)
+        self.assertFalse(state.opp_can_ko_me)
+        self.assertTrue(state.opp_has_revealed_recovery)
+        self.assertTrue(state.opp_has_revealed_status)
+
+        # Opponent bench ordering: alive Snorlax before fainted Golem
+        self.assertEqual(
+            [m.species for m in state.opponent_bench],
+            ["snorlax", "golem"],
+        )
+        self.assertFalse(state.opponent_bench[0].is_fainted)
+        self.assertTrue(state.opponent_bench[0].is_incapacitated)
+        self.assertTrue(state.opponent_bench[1].is_fainted)
+
+    def test_opp_can_ko_me_with_unrevealed_stab_when_low_hp(self) -> None:
+        tauros = _make_gen1_pokemon("tauros", move_ids=["bodyslam"], hp="10/100", active=True)
+        alakazam = _make_gen1_pokemon("alakazam", move_ids=[], hp="100/100", active=True)
+        battle = SimpleNamespace(
+            battle_tag="battle-gen1randombattle-threat-ko",
+            turn=5,
+            active_pokemon=tauros,
+            opponent_active_pokemon=alakazam,
+            available_moves=[tauros.moves["bodyslam"]],
+            available_switches=[],
+            team={"p1: Tauros": tauros},
+            opponent_team={"p2: Alakazam": alakazam},
+            force_switch=False,
+            max_team_size=6,
+        )
+        state = extract_battle_state(battle)
+        self.assertGreater(state.opp_max_expected_damage, 0.25)
+        self.assertTrue(state.opp_can_ko_me)
 
 
 if __name__ == "__main__":

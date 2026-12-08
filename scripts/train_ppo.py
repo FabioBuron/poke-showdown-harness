@@ -22,13 +22,14 @@ from poke_env.player.battle_order import BattleOrder
 
 from poke_harness.agents.nn_model import (
     ActorCriticNet,
+    EntityTransformerNet,
     PolicyNet,
     SlotActorCriticNet,
     load_checkpoint,
     save_checkpoint,
 )
 from poke_harness.core.actions import action_index_to_order, get_action_mask
-from poke_harness.core.features import encode_battle_state
+from poke_harness.core.features import encode_battle_state_for_dim
 from poke_harness.core.state import (
     ActivePokemonState,
     BattleState,
@@ -274,7 +275,7 @@ class PPOTrainingPlayer(Player):
 
     def choose_move(self, battle: AbstractBattle) -> BattleOrder:
         curr_state = extract_battle_state(battle)
-        obs = encode_battle_state(curr_state)
+        obs = encode_battle_state_for_dim(curr_state, self.trainer.model.feature_dim)
         mask = np.asarray(get_action_mask(battle), dtype=bool)
         shaping_weight = self.trainer.config.shaping_weight
 
@@ -465,12 +466,19 @@ def build_or_load_model(
     init_from: str | Path | None = None,
     device: str = "cpu",
     arch: str = "mlp",
+    n_heads: int = 4,
+    n_layers: int = 2,
 ) -> PolicyNet:
     """Create a fresh Actor-Critic model or resume from an existing checkpoint."""
     if init_from is not None:
         model = load_checkpoint(init_from, device=device)
         model.train()
-        if isinstance(model, SlotActorCriticNet):
+        if isinstance(model, EntityTransformerNet):
+            arch_info = (
+                f"arch=transformer, d_model={model.d_model}, "
+                f"n_heads={model.n_heads}, n_layers={model.n_layers}"
+            )
+        elif isinstance(model, SlotActorCriticNet):
             arch_info = f"arch=slot, hidden_dim={model.hidden_dim}"
         else:
             arch_info = f"arch=mlp, hidden_sizes={model.hidden_sizes}"
@@ -481,11 +489,19 @@ def build_or_load_model(
             flush=True,
         )
         return model
+    if arch == "transformer":
+        return EntityTransformerNet(
+            d_model=hidden_sizes[0],
+            n_heads=n_heads,
+            n_layers=n_layers,
+        )
     if arch == "slot":
         return SlotActorCriticNet(hidden_dim=hidden_sizes[0])
     if arch == "mlp":
         return ActorCriticNet(hidden_sizes=hidden_sizes)
-    raise ValueError(f"Unsupported architecture '{arch}'. Expected 'mlp' or 'slot'.")
+    raise ValueError(
+        f"Unsupported architecture '{arch}'. Expected 'mlp', 'slot', or 'transformer'."
+    )
 
 
 def build_opponent(
@@ -519,6 +535,8 @@ async def run_training(args: argparse.Namespace) -> None:
         init_from=args.init_from,
         device="cpu",
         arch=args.arch,
+        n_heads=args.n_heads,
+        n_layers=args.n_layers,
     )
     config = PPOConfig(
         lr=args.lr,
@@ -679,9 +697,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--arch",
         type=str,
-        choices=("mlp", "slot"),
+        choices=("mlp", "slot", "transformer"),
         default="mlp",
-        help="Policy network architecture ('mlp' or 'slot', default: 'mlp').",
+        help="Policy network architecture ('mlp', 'slot', or 'transformer', default: 'mlp').",
+    )
+    parser.add_argument(
+        "--n-heads",
+        type=int,
+        default=4,
+        help="Number of attention heads for transformer arch (default: 4).",
+    )
+    parser.add_argument(
+        "--n-layers",
+        type=int,
+        default=2,
+        help="Number of encoder layers for transformer arch (default: 2).",
     )
     parser.add_argument(
         "--hidden-sizes",
@@ -826,6 +856,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--pool-size must be >= 1.")
     if not (0.0 <= args.latest_prob <= 1.0):
         parser.error("--latest-prob must be between 0.0 and 1.0.")
+    if args.n_heads < 1:
+        parser.error("--n-heads must be >= 1.")
+    if args.n_layers < 1:
+        parser.error("--n-layers must be >= 1.")
     _parse_hidden_sizes(args.hidden_sizes)
     return args
 

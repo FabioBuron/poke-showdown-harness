@@ -119,6 +119,15 @@ class PretrainBCTests(unittest.TestCase):
             self.pretrain_bc.order_to_action_index(battle, Player.create_order(p_bench1)), 5
         )
 
+    def test_parse_args_accepts_transformer_flags(self) -> None:
+        args = self.pretrain_bc.parse_args(
+            ["--arch", "transformer", "--hidden-dim", "128", "--n-heads", "4", "--n-layers", "2"]
+        )
+        self.assertEqual(args.arch, "transformer")
+        self.assertEqual(args.hidden_dim, 128)
+        self.assertEqual(args.n_heads, 4)
+        self.assertEqual(args.n_layers, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

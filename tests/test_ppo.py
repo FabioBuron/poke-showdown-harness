@@ -598,7 +598,11 @@ class TrainPPOScriptTests(unittest.TestCase):
         with (
             patch.object(self.train_ppo, "extract_battle_state", side_effect=fake_extract),
             patch.object(self.train_ppo, "_extract_final_battle_state", side_effect=fake_extract),
-            patch.object(self.train_ppo, "encode_battle_state", side_effect=fake_encode),
+            patch.object(
+                self.train_ppo,
+                "encode_battle_state_for_dim",
+                side_effect=lambda s, _dim: fake_encode(s),
+            ),
             patch.object(self.train_ppo, "get_action_mask", side_effect=fake_mask),
             patch.object(
                 self.train_ppo,
@@ -776,6 +780,69 @@ class TrainPPOScriptTests(unittest.TestCase):
             self.assertIsInstance(resumed, SlotActorCriticNet)
             self.assertTrue(resumed.training)
             self.assertIn("arch=slot, hidden_dim=128", buf_out.getvalue())
+
+    def test_transformer_ppo_update_and_cli_flags(self) -> None:
+        from poke_harness.agents.nn_model import EntityTransformerNet
+        from poke_harness.core.features import (
+            BENCH_FEAT_DIM,
+            BENCH_SLOTS,
+            CONTEXT_DIM,
+            MOVE_FEAT_DIM,
+            MOVE_SLOTS,
+        )
+
+        args = self.train_ppo.parse_args(
+            ["--arch", "transformer", "--hidden-sizes", "64", "--n-heads", "4", "--n-layers", "2"]
+        )
+        self.assertEqual(args.arch, "transformer")
+        self.assertEqual(args.n_heads, 4)
+        self.assertEqual(args.n_layers, 2)
+
+        model = self.train_ppo.build_or_load_model(
+            (64,),
+            device="cpu",
+            arch=args.arch,
+            n_heads=args.n_heads,
+            n_layers=args.n_layers,
+        )
+        self.assertIsInstance(model, EntityTransformerNet)
+        self.assertEqual(model.d_model, 64)
+        self.assertEqual(model.n_heads, 4)
+        self.assertEqual(model.n_layers, 2)
+
+        trainer = PPOTrainer(
+            model=model,
+            config=PPOConfig(lr=1e-3, epochs=2, batch_size=8, entropy_coef=0.01),
+            device="cpu",
+        )
+        buf = RolloutBuffer()
+        torch.manual_seed(11)
+        obs_batch = torch.rand(16, FEATURE_DIM)
+        moves_end = CONTEXT_DIM + MOVE_SLOTS * MOVE_FEAT_DIM
+        bench_end = moves_end + BENCH_SLOTS * BENCH_FEAT_DIM
+        obs_batch[:, CONTEXT_DIM:moves_end].reshape(16, MOVE_SLOTS, MOVE_FEAT_DIM)[:, :, 0] = 1.0
+        obs_batch[:, moves_end:bench_end].reshape(16, BENCH_SLOTS, BENCH_FEAT_DIM)[:, :, 0] = 1.0
+        mask_t = torch.tensor(
+            [True, True, False, False, True, False, False, False, False],
+            dtype=torch.bool,
+        )
+        for idx in range(16):
+            obs = obs_batch[idx]
+            with torch.no_grad():
+                act_t, lp_t, val_t = model.act(obs.unsqueeze(0), mask_t.unsqueeze(0))
+            buf.add(
+                obs.numpy(),
+                mask_t.numpy(),
+                int(act_t.item()),
+                float(lp_t.item()),
+                0.2 if idx == 15 else 0.0,
+                float(val_t.item()),
+                idx == 15,
+            )
+
+        metrics = trainer.update(buf, last_value=0.0)
+        for key, value in metrics.items():
+            self.assertTrue(math.isfinite(value), msg=f"{key} is not finite: {value}")
 
 
 if __name__ == "__main__":

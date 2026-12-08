@@ -59,10 +59,11 @@ _SYSTEM_INSTRUCTIONS = """\
 You are a competitive Gen 1 Pokémon battle agent.
 Analyze the provided BattleState JSON and select the optimal action.
 Key precomputed fields:
-- global: `outspeeds` (1.0=you are faster, 0.0=opponent is faster, 0.5=tie, accounting for level, boosts, and paralysis), `opponent_has_sleep` (Sleep Clause: true if an opponent Pokémon is already asleep).
-- my_moves: `expected_damage` (real Gen 1 damage estimate as fraction of opponent max HP, accounting for level, STAB, effectiveness, and stat boosts/defenses), `kills_opponent`, `type_multiplier`, `is_stab`, `base_power`, `accuracy`, `category`.
-- my_active / opponent_active: `hp_fraction`, `level`, `types`, `status`, `boosts`, base stats (`base_hp`, `base_atk`, `base_def`, `base_spa`, `base_spd`, `base_speed`), plus `offensive_multiplier` and `defensive_multiplier` on `my_active`.
-- my_bench: `offensive_multiplier`, `defensive_multiplier`, `bench_outspeeds`, `can_switch`, `fainted`.
+- global: `outspeeds` (1.0=you are faster, 0.0=opponent is faster, 0.5=tie, accounting for level, boosts, and paralysis), `opponent_has_sleep` (Sleep Clause), `opponent_has_freeze` (Freeze Clause), `opp_unrevealed_count` (unrevealed opponent Pokémon), `opp_max_expected_damage` / `opp_can_ko_me` (opponent threat on your active), `opp_has_revealed_recovery`, `opp_has_revealed_status`.
+- my_moves: `expected_damage` (real Gen 1 damage estimate as fraction of opponent max HP, accounting for level, STAB, effectiveness, burn, screens, and stat boosts/defenses), `kills_opponent`, `type_multiplier`, `is_stab`, `base_power`, `accuracy`, `category`, `pp_fraction`.
+- my_active / opponent_active: `hp_fraction`, `level`, `types`, `status`, `boosts`, base stats (`base_hp`, `base_atk`, `base_def`, `base_spa`, `base_spd`, `base_speed`), volatiles/screens (`has_substitute`, `is_confused`, `has_leech_seed`, `is_trapped`, `has_reflect`, `has_light_screen`), plus `offensive_multiplier` and `defensive_multiplier` on `my_active`.
+- my_bench: `offensive_multiplier`, `defensive_multiplier`, `bench_outspeeds`, `can_switch`, `fainted`, `is_burned_or_poisoned`.
+- opponent_bench: revealed opponent Pokémon (`hp_fraction`, `is_fainted`, `is_incapacitated`, `is_paralyzed`, `offensive_vs_my_active`, `defensive_vs_my_active`).
 - `force_switch`: when true, you must switch to a healthy bench Pokémon with `can_switch=true`.
 
 Rules:

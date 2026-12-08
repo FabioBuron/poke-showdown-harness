@@ -17,6 +17,8 @@ from poke_harness.core.features import (
     FEATURE_DIM,
     MOVE_FEAT_DIM,
     MOVE_SLOTS,
+    OPP_BENCH_FEAT_DIM,
+    OPP_BENCH_SLOTS,
 )
 
 
@@ -24,6 +26,13 @@ def _ortho_linear(in_features: int, out_features: int, gain: float) -> nn.Linear
     """Create a ``nn.Linear`` layer with orthogonal weight init and zero bias."""
     layer = nn.Linear(in_features, out_features)
     nn.init.orthogonal_(layer.weight, gain=gain)
+    nn.init.constant_(layer.bias, 0.0)
+    return layer
+
+
+def _zero_bias_linear(in_features: int, out_features: int) -> nn.Linear:
+    """Create a ``nn.Linear`` layer with zero-initialized bias."""
+    layer = nn.Linear(in_features, out_features)
     nn.init.constant_(layer.bias, 0.0)
     return layer
 
@@ -39,8 +48,26 @@ def _masked_max_pool(emb: torch.Tensor, exists: torch.Tensor) -> torch.Tensor:
     return torch.where(has_any, max_vals, torch.zeros_like(max_vals))
 
 
+def _masked_mean_pool(emb: torch.Tensor, exists: torch.Tensor) -> torch.Tensor:
+    """Mean-pool ``emb`` ``(B, S, D)`` over slots where ``exists`` ``(B, S)`` is True.
+
+    Rows with no existing slots return exact 0.0 and finite gradients.
+    """
+    mask = exists.unsqueeze(-1).to(dtype=emb.dtype)
+    counts = mask.sum(dim=1)
+    safe_sum = (emb * mask).sum(dim=1)
+    mean = safe_sum / counts.clamp(min=1.0)
+    return torch.where(counts > 0.0, mean, torch.zeros_like(mean))
+
+
 class _ActorCriticBase(nn.Module):
     """Shared masked-action distribution, sampling, and evaluation methods."""
+
+    input_dim: int
+
+    @property
+    def feature_dim(self) -> int:
+        return self.input_dim
 
     def _mask_logits(
         self,
@@ -139,6 +166,8 @@ class SlotActorCriticNet(_ActorCriticBase):
         move_dim: int = MOVE_FEAT_DIM,
         bench_slots: int = BENCH_SLOTS,
         bench_dim: int = BENCH_FEAT_DIM,
+        opp_bench_slots: int = OPP_BENCH_SLOTS,
+        opp_bench_dim: int = OPP_BENCH_FEAT_DIM,
     ) -> None:
         super().__init__()
         if hidden_dim <= 0:
@@ -150,7 +179,14 @@ class SlotActorCriticNet(_ActorCriticBase):
         self.move_dim = move_dim
         self.bench_slots = bench_slots
         self.bench_dim = bench_dim
-        self.input_dim = context_dim + move_slots * move_dim + bench_slots * bench_dim
+        self.opp_bench_slots = opp_bench_slots
+        self.opp_bench_dim = opp_bench_dim
+        self.input_dim = (
+            context_dim
+            + move_slots * move_dim
+            + bench_slots * bench_dim
+            + opp_bench_slots * opp_bench_dim
+        )
         self.action_dim = move_slots + bench_slots
 
         hidden_gain = math.sqrt(2.0)
@@ -196,12 +232,13 @@ class SlotActorCriticNet(_ActorCriticBase):
 
         batch_size = x.shape[0]
         moves_end = self.context_dim + self.move_slots * self.move_dim
+        bench_end = moves_end + self.bench_slots * self.bench_dim
 
         ctx_in = x[:, : self.context_dim]
         moves_in = x[:, self.context_dim : moves_end].reshape(
             batch_size, self.move_slots, self.move_dim
         )
-        bench_in = x[:, moves_end:].reshape(
+        bench_in = x[:, moves_end:bench_end].reshape(
             batch_size, self.bench_slots, self.bench_dim
         )
 
@@ -248,14 +285,218 @@ class SlotActorCriticNet(_ActorCriticBase):
         return logits, value
 
 
-PolicyNet = ActorCriticNet | SlotActorCriticNet
+class EntityTransformerNet(_ActorCriticBase):
+    """Permutation-equivariant Transformer Actor-Critic over battle entities."""
+
+    def __init__(
+        self,
+        d_model: int = 128,
+        n_heads: int = 4,
+        n_layers: int = 2,
+        ffn_dim: int | None = None,
+        context_dim: int = CONTEXT_DIM,
+        move_slots: int = MOVE_SLOTS,
+        move_dim: int = MOVE_FEAT_DIM,
+        bench_slots: int = BENCH_SLOTS,
+        bench_dim: int = BENCH_FEAT_DIM,
+        opp_bench_slots: int = OPP_BENCH_SLOTS,
+        opp_bench_dim: int = OPP_BENCH_FEAT_DIM,
+    ) -> None:
+        super().__init__()
+        if d_model <= 0:
+            raise ValueError("d_model must be positive")
+        if n_heads <= 0:
+            raise ValueError("n_heads must be positive")
+        if n_layers <= 0:
+            raise ValueError("n_layers must be positive")
+        if d_model % n_heads != 0:
+            raise ValueError(f"d_model ({d_model}) must be divisible by n_heads ({n_heads})")
+        resolved_ffn_dim = 2 * d_model if ffn_dim is None else ffn_dim
+        if resolved_ffn_dim <= 0:
+            raise ValueError("ffn_dim must be positive")
+
+        self.d_model = d_model
+        self.n_heads = n_heads
+        self.n_layers = n_layers
+        self.ffn_dim = resolved_ffn_dim
+        self.context_dim = context_dim
+        self.move_slots = move_slots
+        self.move_dim = move_dim
+        self.bench_slots = bench_slots
+        self.bench_dim = bench_dim
+        self.opp_bench_slots = opp_bench_slots
+        self.opp_bench_dim = opp_bench_dim
+        self.input_dim = (
+            context_dim
+            + move_slots * move_dim
+            + bench_slots * bench_dim
+            + opp_bench_slots * opp_bench_dim
+        )
+        self.action_dim = move_slots + bench_slots
+
+        self.ctx_proj = nn.Sequential(
+            _zero_bias_linear(context_dim, d_model),
+            nn.LayerNorm(d_model),
+            nn.GELU(),
+            _zero_bias_linear(d_model, d_model),
+        )
+        self.move_proj = nn.Sequential(
+            _zero_bias_linear(move_dim, d_model),
+            nn.LayerNorm(d_model),
+            nn.GELU(),
+            _zero_bias_linear(d_model, d_model),
+        )
+        self.bench_proj = nn.Sequential(
+            _zero_bias_linear(bench_dim, d_model),
+            nn.LayerNorm(d_model),
+            nn.GELU(),
+            _zero_bias_linear(d_model, d_model),
+        )
+        self.opp_bench_proj = nn.Sequential(
+            _zero_bias_linear(opp_bench_dim, d_model),
+            nn.LayerNorm(d_model),
+            nn.GELU(),
+            _zero_bias_linear(d_model, d_model),
+        )
+
+        self.entity_type_emb = nn.Embedding(4, d_model)
+        entity_type_ids = (
+            [0]
+            + [1] * move_slots
+            + [2] * bench_slots
+            + [3] * opp_bench_slots
+        )
+        self.register_buffer(
+            "entity_type_ids",
+            torch.tensor(entity_type_ids, dtype=torch.long),
+            persistent=False,
+        )
+
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=n_heads,
+            dim_feedforward=resolved_ffn_dim,
+            dropout=0.0,
+            activation="gelu",
+            batch_first=True,
+            norm_first=True,
+        )
+        self.transformer = nn.TransformerEncoder(
+            encoder_layer,
+            num_layers=n_layers,
+            norm=nn.LayerNorm(d_model),
+            enable_nested_tensor=False,
+        )
+
+        self.move_actor_head = nn.Sequential(
+            _zero_bias_linear(d_model, d_model),
+            nn.GELU(),
+            _ortho_linear(d_model, 1, gain=0.01),
+        )
+        self.bench_actor_head = nn.Sequential(
+            _zero_bias_linear(d_model, d_model),
+            nn.GELU(),
+            _ortho_linear(d_model, 1, gain=0.01),
+        )
+        self.critic_head = nn.Sequential(
+            _zero_bias_linear(4 * d_model, d_model),
+            nn.GELU(),
+            _ortho_linear(d_model, 1, gain=1.0),
+        )
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return raw policy logits and state values for 1D or batched 2D observations."""
+        squeeze_output = x.ndim == 1
+        if squeeze_output:
+            x = x.unsqueeze(0)
+
+        batch_size = x.shape[0]
+        moves_end = self.context_dim + self.move_slots * self.move_dim
+        bench_end = moves_end + self.bench_slots * self.bench_dim
+
+        ctx_in = x[:, : self.context_dim]
+        moves_in = x[:, self.context_dim : moves_end].reshape(
+            batch_size, self.move_slots, self.move_dim
+        )
+        bench_in = x[:, moves_end:bench_end].reshape(
+            batch_size, self.bench_slots, self.bench_dim
+        )
+        opp_bench_in = x[:, bench_end:].reshape(
+            batch_size, self.opp_bench_slots, self.opp_bench_dim
+        )
+
+        ctx_tok = self.ctx_proj(ctx_in).unsqueeze(1)
+        move_tok = self.move_proj(moves_in)
+        bench_tok = self.bench_proj(bench_in)
+        opp_tok = self.opp_bench_proj(opp_bench_in)
+
+        tokens = torch.cat([ctx_tok, move_tok, bench_tok, opp_tok], dim=1)
+        tokens = tokens + self.entity_type_emb(self.entity_type_ids).unsqueeze(0)
+
+        move_exists = moves_in[:, :, 0] > 0.5
+        bench_exists = bench_in[:, :, 0] > 0.5
+        opp_exists = opp_bench_in[:, :, 0] > 0.5
+        ctx_pad = torch.zeros(
+            (batch_size, 1), dtype=torch.bool, device=tokens.device
+        )
+        src_key_padding_mask = torch.cat(
+            [ctx_pad, ~move_exists, ~bench_exists, ~opp_exists],
+            dim=1,
+        )
+
+        h = self.transformer(tokens, src_key_padding_mask=src_key_padding_mask)
+
+        move_start = 1
+        bench_start = move_start + self.move_slots
+        opp_start = bench_start + self.bench_slots
+
+        ctx_out = h[:, 0]
+        move_out = h[:, move_start:bench_start]
+        bench_out = h[:, bench_start:opp_start]
+        opp_out = h[:, opp_start:]
+
+        move_logits = self.move_actor_head(move_out).squeeze(-1)
+        bench_logits = self.bench_actor_head(bench_out).squeeze(-1)
+        logits = torch.cat([move_logits, bench_logits], dim=-1)
+
+        move_pool = _masked_mean_pool(move_out, move_exists)
+        bench_pool = _masked_mean_pool(bench_out, bench_exists)
+        opp_pool = _masked_mean_pool(opp_out, opp_exists)
+        critic_in = torch.cat([ctx_out, move_pool, bench_pool, opp_pool], dim=-1)
+        value = self.critic_head(critic_in).squeeze(-1)
+
+        if squeeze_output:
+            return logits.squeeze(0), value.squeeze(0)
+        return logits, value
+
+
+PolicyNet = ActorCriticNet | SlotActorCriticNet | EntityTransformerNet
 
 
 def save_checkpoint(path: str | Path, model: PolicyNet) -> None:
     """Save model architecture config and state dict to ``path``."""
     ckpt_path = Path(path)
     ckpt_path.parent.mkdir(parents=True, exist_ok=True)
-    if isinstance(model, SlotActorCriticNet):
+    if isinstance(model, EntityTransformerNet):
+        payload = {
+            "arch": "transformer",
+            "config": {
+                "feature_dim": model.input_dim,
+                "d_model": model.d_model,
+                "n_heads": model.n_heads,
+                "n_layers": model.n_layers,
+                "ffn_dim": model.ffn_dim,
+                "context_dim": model.context_dim,
+                "move_slots": model.move_slots,
+                "move_dim": model.move_dim,
+                "bench_slots": model.bench_slots,
+                "bench_dim": model.bench_dim,
+                "opp_bench_slots": model.opp_bench_slots,
+                "opp_bench_dim": model.opp_bench_dim,
+            },
+            "state_dict": model.state_dict(),
+        }
+    elif isinstance(model, SlotActorCriticNet):
         payload = {
             "arch": "slot",
             "config": {
@@ -266,6 +507,8 @@ def save_checkpoint(path: str | Path, model: PolicyNet) -> None:
                 "move_dim": model.move_dim,
                 "bench_slots": model.bench_slots,
                 "bench_dim": model.bench_dim,
+                "opp_bench_slots": model.opp_bench_slots,
+                "opp_bench_dim": model.opp_bench_dim,
                 "cross_context": True,
             },
             "state_dict": model.state_dict(),
@@ -291,18 +534,34 @@ def load_checkpoint(
     payload = torch.load(Path(path), map_location=device, weights_only=True)
     arch = payload.get("arch", "mlp")
     config = payload["config"]
-    if arch == "slot":
+    if arch == "transformer":
+        model: PolicyNet = EntityTransformerNet(
+            d_model=config["d_model"],
+            n_heads=config["n_heads"],
+            n_layers=config["n_layers"],
+            ffn_dim=config.get("ffn_dim"),
+            context_dim=config["context_dim"],
+            move_slots=config["move_slots"],
+            move_dim=config["move_dim"],
+            bench_slots=config["bench_slots"],
+            bench_dim=config["bench_dim"],
+            opp_bench_slots=config.get("opp_bench_slots", OPP_BENCH_SLOTS),
+            opp_bench_dim=config.get("opp_bench_dim", OPP_BENCH_FEAT_DIM),
+        )
+    elif arch == "slot":
         if not config.get("cross_context", False):
             raise ValueError(
                 "Incompatible legacy SlotActorCriticNet checkpoint without cross_context=True"
             )
-        model: PolicyNet = SlotActorCriticNet(
+        model = SlotActorCriticNet(
             hidden_dim=config["hidden_dim"],
             context_dim=config["context_dim"],
             move_slots=config["move_slots"],
             move_dim=config["move_dim"],
             bench_slots=config["bench_slots"],
             bench_dim=config["bench_dim"],
+            opp_bench_slots=config.get("opp_bench_slots", 0),
+            opp_bench_dim=config.get("opp_bench_dim", 0),
         )
     elif arch == "mlp":
         model = ActorCriticNet(

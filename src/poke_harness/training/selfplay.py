@@ -15,7 +15,7 @@ from poke_env.player.battle_order import BattleOrder
 
 from poke_harness.agents.nn_model import PolicyNet
 from poke_harness.core.actions import action_index_to_order, get_action_mask
-from poke_harness.core.features import encode_battle_state
+from poke_harness.core.features import encode_battle_state_for_dim
 from poke_harness.core.state import extract_battle_state
 
 
@@ -108,7 +108,7 @@ class SelfPlayPoolPlayer(Player):
     def choose_move(self, battle: AbstractBattle) -> BattleOrder:
         """Select a legal Showdown order using the currently loaded snapshot."""
         state = extract_battle_state(battle)
-        obs = encode_battle_state(state)
+        obs = encode_battle_state_for_dim(state, self.model.feature_dim)
         mask = np.asarray(get_action_mask(battle), dtype=bool)
         if not mask.any():
             return self.choose_random_move(battle)

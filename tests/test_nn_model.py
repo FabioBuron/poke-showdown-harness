@@ -7,8 +7,10 @@ from pathlib import Path
 import torch
 from torch import nn
 
+from poke_harness.agents.nn_agent import NNHarnessPlayer
 from poke_harness.agents.nn_model import (
     ActorCriticNet,
+    EntityTransformerNet,
     SlotActorCriticNet,
     load_checkpoint,
     save_checkpoint,
@@ -19,8 +21,18 @@ from poke_harness.core.features import (
     BENCH_SLOTS,
     CONTEXT_DIM,
     FEATURE_DIM,
+    FEATURE_DIM_V2,
     MOVE_FEAT_DIM,
     MOVE_SLOTS,
+    OPP_BENCH_FEAT_DIM,
+    OPP_BENCH_SLOTS,
+)
+from poke_harness.core.state import (
+    ActivePokemonState,
+    BattleState,
+    BenchPokemonState,
+    MoveInfo,
+    OpponentBenchPokemonState,
 )
 
 
@@ -142,10 +154,15 @@ class SlotActorCriticNetTests(unittest.TestCase):
     def _make_structured_obs(batch_size: int = 4) -> torch.Tensor:
         x = torch.randn(batch_size, FEATURE_DIM)
         moves_end = CONTEXT_DIM + MOVE_SLOTS * MOVE_FEAT_DIM
+        bench_end = moves_end + BENCH_SLOTS * BENCH_FEAT_DIM
         moves = x[:, CONTEXT_DIM:moves_end].reshape(batch_size, MOVE_SLOTS, MOVE_FEAT_DIM)
-        bench = x[:, moves_end:].reshape(batch_size, BENCH_SLOTS, BENCH_FEAT_DIM)
+        bench = x[:, moves_end:bench_end].reshape(batch_size, BENCH_SLOTS, BENCH_FEAT_DIM)
+        opp_bench = x[:, bench_end:].reshape(
+            batch_size, OPP_BENCH_SLOTS, OPP_BENCH_FEAT_DIM
+        )
         moves[:, :, 0] = 1.0
         bench[:, :, 0] = 1.0
+        opp_bench[:, :, 0] = 1.0
         return x
 
     @staticmethod
@@ -168,7 +185,10 @@ class SlotActorCriticNetTests(unittest.TestCase):
         if single:
             out = out.unsqueeze(0)
         moves_end = CONTEXT_DIM + MOVE_SLOTS * MOVE_FEAT_DIM
-        bench = out[:, moves_end:].reshape(out.shape[0], BENCH_SLOTS, BENCH_FEAT_DIM)
+        bench_end = moves_end + BENCH_SLOTS * BENCH_FEAT_DIM
+        bench = out[:, moves_end:bench_end].reshape(
+            out.shape[0], BENCH_SLOTS, BENCH_FEAT_DIM
+        )
         tmp = bench[:, slot_a, :].clone()
         bench[:, slot_a, :] = bench[:, slot_b, :]
         bench[:, slot_b, :] = tmp
@@ -235,8 +255,9 @@ class SlotActorCriticNetTests(unittest.TestCase):
         moves_end = CONTEXT_DIM + MOVE_SLOTS * MOVE_FEAT_DIM
 
         # Case 1: Zero bench slots (all 5 bench slots zeroed, exists=0)
+        bench_end = moves_end + BENCH_SLOTS * BENCH_FEAT_DIM
         x_zero_bench = self._make_structured_obs(batch_size=3)
-        x_zero_bench[:, moves_end:] = 0.0
+        x_zero_bench[:, moves_end:bench_end] = 0.0
         mask_moves_only = torch.zeros(3, ACTION_SPACE_SIZE, dtype=torch.bool)
         mask_moves_only[:, :4] = True
 
@@ -377,6 +398,194 @@ class SlotActorCriticNetTests(unittest.TestCase):
         self.assertFalse(
             torch.allclose(base_logits[:, MOVE_SLOTS:], move_mod_logits[:, MOVE_SLOTS:])
         )
+
+
+class EntityTransformerNetTests(unittest.TestCase):
+    @staticmethod
+    def _make_obs(batch_size: int = 4) -> torch.Tensor:
+        return SlotActorCriticNetTests._make_structured_obs(batch_size=batch_size)
+
+    @staticmethod
+    def _swap_opp_bench_slots(x: torch.Tensor, slot_a: int, slot_b: int) -> torch.Tensor:
+        out = x.clone()
+        single = out.ndim == 1
+        if single:
+            out = out.unsqueeze(0)
+        bench_end = CONTEXT_DIM + MOVE_SLOTS * MOVE_FEAT_DIM + BENCH_SLOTS * BENCH_FEAT_DIM
+        opp = out[:, bench_end:].reshape(
+            out.shape[0], OPP_BENCH_SLOTS, OPP_BENCH_FEAT_DIM
+        )
+        tmp = opp[:, slot_a, :].clone()
+        opp[:, slot_a, :] = opp[:, slot_b, :]
+        opp[:, slot_b, :] = tmp
+        return out.squeeze(0) if single else out
+
+    def test_move_bench_and_opp_bench_permutation_equivariance(self) -> None:
+        torch.manual_seed(17)
+        model = EntityTransformerNet(d_model=64, n_heads=4, n_layers=2)
+        model.eval()
+        x = self._make_obs(batch_size=3)
+
+        with torch.no_grad():
+            logits, values = model(x)
+
+        # Move swap 0 <-> 2
+        x_move_swap = SlotActorCriticNetTests._swap_move_slots(x, 0, 2)
+        with torch.no_grad():
+            logits_ms, values_ms = model(x_move_swap)
+        self.assertTrue(torch.allclose(logits_ms[:, 0], logits[:, 2], atol=1e-5))
+        self.assertTrue(torch.allclose(logits_ms[:, 2], logits[:, 0], atol=1e-5))
+        self.assertTrue(torch.allclose(logits_ms[:, 4:9], logits[:, 4:9], atol=1e-5))
+        self.assertTrue(torch.allclose(values_ms, values, atol=1e-5))
+
+        # Bench swap 0 <-> 4
+        x_bench_swap = SlotActorCriticNetTests._swap_bench_slots(x, 0, 4)
+        with torch.no_grad():
+            logits_bs, values_bs = model(x_bench_swap)
+        self.assertTrue(torch.allclose(logits_bs[:, 4], logits[:, 8], atol=1e-5))
+        self.assertTrue(torch.allclose(logits_bs[:, 8], logits[:, 4], atol=1e-5))
+        self.assertTrue(torch.allclose(logits_bs[:, 0:4], logits[:, 0:4], atol=1e-5))
+        self.assertTrue(torch.allclose(values_bs, values, atol=1e-5))
+
+        # Opponent bench swap 0 <-> 3: all action logits & value invariant
+        x_opp_swap = self._swap_opp_bench_slots(x, 0, 3)
+        with torch.no_grad():
+            logits_os, values_os = model(x_opp_swap)
+        self.assertTrue(torch.allclose(logits_os, logits, atol=1e-5))
+        self.assertTrue(torch.allclose(values_os, values, atol=1e-5))
+
+    def test_zero_own_bench_and_zero_opp_bench_finite_forward_and_backward(self) -> None:
+        torch.manual_seed(29)
+        model = EntityTransformerNet(d_model=64, n_heads=4, n_layers=2)
+        moves_end = CONTEXT_DIM + MOVE_SLOTS * MOVE_FEAT_DIM
+
+        x = self._make_obs(batch_size=3)
+        x[:, moves_end:] = 0.0  # 0 own bench AND 0 opp bench
+        mask = torch.zeros(3, ACTION_SPACE_SIZE, dtype=torch.bool)
+        mask[:, :4] = True
+
+        model.zero_grad()
+        logits, values = model(x)
+        self.assertTrue(torch.isfinite(logits).all())
+        self.assertTrue(torch.isfinite(values).all())
+
+        actions, log_probs, act_values = model.act(x, mask, deterministic=False)
+        self.assertTrue(torch.isfinite(log_probs).all())
+        self.assertTrue(torch.isfinite(act_values).all())
+
+        eval_lp, entropy, eval_val = model.evaluate_actions(x, mask, actions)
+        loss = -(eval_lp.mean() + entropy.mean()) + eval_val.pow(2).mean()
+        loss.backward()
+
+        for name, param in model.named_parameters():
+            if param.requires_grad:
+                self.assertIsNotNone(param.grad, msg=f"Missing grad for {name}")
+                self.assertTrue(
+                    torch.isfinite(param.grad).all(),
+                    msg=f"Non-finite grad for {name}",
+                )
+
+        # Also check 1D observation support
+        logits_1d, val_1d = model(x[0])
+        self.assertEqual(logits_1d.shape, (ACTION_SPACE_SIZE,))
+        self.assertEqual(val_1d.ndim, 0)
+
+    def test_transformer_checkpoint_roundtrip(self) -> None:
+        torch.manual_seed(7)
+        model = EntityTransformerNet(d_model=128, n_heads=4, n_layers=2)
+        model.eval()
+        self.assertEqual(model.feature_dim, FEATURE_DIM)
+        x = self._make_obs(batch_size=2)
+        with torch.no_grad():
+            expected_logits, expected_values = model(x)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ckpt_path = Path(tmpdir) / "transformer.pt"
+            save_checkpoint(ckpt_path, model)
+            loaded = load_checkpoint(ckpt_path, device="cpu")
+
+        self.assertIsInstance(loaded, EntityTransformerNet)
+        self.assertEqual(loaded.feature_dim, FEATURE_DIM)
+        self.assertFalse(loaded.training)
+        with torch.no_grad():
+            loaded_logits, loaded_values = loaded(x)
+        self.assertTrue(torch.allclose(loaded_logits, expected_logits))
+        self.assertTrue(torch.allclose(loaded_values, expected_values))
+
+    def test_legacy_v2_checkpoint_compatibility(self) -> None:
+        legacy_path = Path("models/nn_medium_sp2.pt")
+        if not legacy_path.exists():
+            self.skipTest("models/nn_medium_sp2.pt not present on disk")
+
+        player = NNHarnessPlayer(
+            agent_name="legacy-v2-test",
+            metrics_store=None,
+            checkpoint_path=legacy_path,
+            deterministic=True,
+            start_listening=False,
+        )
+        self.assertEqual(player.model.feature_dim, FEATURE_DIM_V2)
+
+        state = BattleState(
+            turn=4,
+            my_active=ActivePokemonState(
+                species="tauros",
+                hp_fraction=0.9,
+                types=["normal"],
+                status=None,
+                boosts={},
+                base_speed=110,
+                has_reflect=True,
+            ),
+            my_moves=[
+                MoveInfo(
+                    id="bodyslam",
+                    type="normal",
+                    category="physical",
+                    base_power=85,
+                    accuracy=100.0,
+                    type_multiplier=1.0,
+                    is_stab=True,
+                    expected_damage=0.45,
+                    pp_fraction=0.8,
+                )
+            ],
+            my_bench=[
+                BenchPokemonState(
+                    species="chansey",
+                    hp_fraction=1.0,
+                    types=["normal"],
+                    status=None,
+                    fainted=False,
+                    offensive_multiplier=1.0,
+                    defensive_multiplier=1.0,
+                    can_switch=True,
+                )
+            ],
+            opponent_active=ActivePokemonState(
+                species="snorlax",
+                hp_fraction=0.8,
+                types=["normal"],
+                status=None,
+                boosts={},
+                base_speed=30,
+            ),
+            opponent_remaining_pokemon=5,
+            force_switch=False,
+            opponent_has_freeze=True,
+            opp_unrevealed_count=2,
+            opponent_bench=[
+                OpponentBenchPokemonState(
+                    species="starmie",
+                    hp_fraction=1.0,
+                    is_fainted=False,
+                )
+            ],
+        )
+        mask = [True, False, False, False, True, False, False, False, False]
+        decision = player.select_action(state, ["bodyslam", "switch chansey"], mask)
+        self.assertFalse(decision.used_fallback)
+        self.assertIn(decision.action_id, {"bodyslam", "switch chansey"})
 
 
 if __name__ == "__main__":

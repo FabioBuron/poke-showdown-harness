@@ -19,7 +19,12 @@ from poke_env.battle import AbstractBattle, Move, Pokemon
 from poke_env.player import SimpleHeuristicsPlayer
 from poke_env.player.battle_order import BattleOrder
 
-from poke_harness.agents.nn_model import SlotActorCriticNet, save_checkpoint
+from poke_harness.agents.nn_model import (
+    EntityTransformerNet,
+    PolicyNet,
+    SlotActorCriticNet,
+    save_checkpoint,
+)
 from poke_harness.core.actions import get_action_mask
 from poke_harness.core.features import encode_battle_state
 from poke_harness.core.state import extract_battle_state
@@ -181,7 +186,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--episodes", type=int, default=1000)
     parser.add_argument("--max-concurrent", type=int, default=8)
+    parser.add_argument("--arch", type=str, choices=("slot", "transformer"), default="slot")
     parser.add_argument("--hidden-dim", type=int, default=128)
+    parser.add_argument("--n-heads", type=int, default=4)
+    parser.add_argument("--n-layers", type=int, default=2)
     parser.add_argument("--epochs", type=int, default=15)
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--lr", type=float, default=1e-3)
@@ -223,7 +231,7 @@ async def _collect_episodes(args: argparse.Namespace) -> list[
 
 
 def _evaluate(
-    model: SlotActorCriticNet,
+    model: PolicyNet,
     obs: torch.Tensor,
     masks: torch.Tensor,
     actions: torch.Tensor,
@@ -309,7 +317,14 @@ def main(argv: list[str] | None = None) -> None:
         f"val={len(val_eps)} episodes ({val_obs.shape[0]} transitions)"
     )
 
-    model = SlotActorCriticNet(hidden_dim=args.hidden_dim)
+    if args.arch == "transformer":
+        model: PolicyNet = EntityTransformerNet(
+            d_model=args.hidden_dim,
+            n_heads=args.n_heads,
+            n_layers=args.n_layers,
+        )
+    else:
+        model = SlotActorCriticNet(hidden_dim=args.hidden_dim)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
 
     best_val_loss = float("inf")
