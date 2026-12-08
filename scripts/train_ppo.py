@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import gc
 import os
 import random
 import time
@@ -750,6 +751,14 @@ async def run_training(args: argparse.Namespace) -> None:
                     chunk_wins = player.total_wins - wins_before
                     chunk_games = player.episodes_finished - eps_before
                     pool.record_chunk(snap_tag, chunk_wins, chunk_games)
+                for p in (player, heuristic_opponent, pool_opponent):
+                    if p is not None and hasattr(p, "_battles"):
+                        finished_tags = [
+                            tag for tag, b in p._battles.items() if b.finished
+                        ]
+                        for tag in finished_tags:
+                            p._battles.pop(tag, None)
+                gc.collect()
                 while (
                     player.episodes_finished >= next_snapshot_ep
                     and next_snapshot_ep < args.episodes
