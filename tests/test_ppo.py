@@ -14,9 +14,24 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
-from poke_harness.agents.nn_model import ActorCriticNet, SlotActorCriticNet, save_checkpoint
+from poke_harness.agents.nn_model import (
+    ActorCriticNet,
+    EntityTransformerNet,
+    SlotActorCriticNet,
+    save_checkpoint,
+)
 from poke_harness.core.actions import ACTION_SPACE_SIZE
-from poke_harness.core.features import FEATURE_DIM
+from poke_harness.core.features import (
+    BENCH_FEAT_DIM,
+    BENCH_SLOTS,
+    CONTEXT_DIM,
+    FEATURE_DIM,
+    MOVE_FEAT_DIM,
+    MOVE_SLOTS,
+    PRIV_DIM,
+    PRIV_FEAT_DIM,
+    PRIV_SLOTS,
+)
 from poke_harness.core.state import (
     ActivePokemonState,
     BattleState,
@@ -29,6 +44,7 @@ from poke_harness.training.ppo import (
     RolloutBuffer,
     compute_board_potential,
     compute_turn_reward,
+    resolve_device,
 )
 
 
@@ -763,6 +779,70 @@ class TrainPPOScriptTests(unittest.TestCase):
         metrics = trainer.update(buf, last_value=0.0)
         for key, value in metrics.items():
             self.assertTrue(math.isfinite(value), msg=f"{key} is not finite: {value}")
+
+    def test_pbrs_shaping_scale_zero_preserves_terminal_rewards(self) -> None:
+        s1 = _make_state(my_hp=1.0, opp_hp=1.0)
+        s2 = _make_state(my_hp=1.0, opp_hp=0.2)
+        non_term = compute_turn_reward(s1, s2, battle_finished=False, won=None, shaping_scale=0.0)
+        self.assertEqual(non_term, 0.0)
+        win_rew = compute_turn_reward(s1, s2, battle_finished=True, won=True, shaping_scale=0.0)
+        self.assertEqual(win_rew, 1.0)
+        loss_rew = compute_turn_reward(s1, s2, battle_finished=True, won=False, shaping_scale=0.0)
+        self.assertEqual(loss_rew, -1.0)
+        self.assertEqual(resolve_device("cpu"), "cpu")
+        self.assertIn(resolve_device("auto"), ("cpu", "cuda"))
+
+    def test_ppo_update_with_privileged_critic_and_priv_obs(self) -> None:
+        torch.manual_seed(21)
+        model = EntityTransformerNet(
+            d_model=32, n_heads=4, n_layers=1, use_privileged_critic=True
+        )
+        trainer = PPOTrainer(
+            model=model,
+            config=PPOConfig(lr=1e-3, epochs=1, batch_size=8, entropy_coef=0.01),
+            device="cpu",
+        )
+        buf = RolloutBuffer()
+        obs_batch = torch.rand(16, FEATURE_DIM)
+        moves_end = CONTEXT_DIM + MOVE_SLOTS * MOVE_FEAT_DIM
+        bench_end = moves_end + BENCH_SLOTS * BENCH_FEAT_DIM
+        obs_batch[:, CONTEXT_DIM:moves_end].reshape(16, MOVE_SLOTS, MOVE_FEAT_DIM)[:, :, 0] = 1.0
+        obs_batch[:, moves_end:bench_end].reshape(16, BENCH_SLOTS, BENCH_FEAT_DIM)[:, :, 0] = 1.0
+        priv_batch = torch.rand(16, PRIV_SLOTS, PRIV_FEAT_DIM)
+        priv_batch[:, :, 0] = 1.0
+        priv_flat = priv_batch.reshape(16, PRIV_DIM)
+        mask_t = torch.tensor(
+            [True, True, False, False, True, False, False, False, False],
+            dtype=torch.bool,
+        )
+        for idx in range(16):
+            obs = obs_batch[idx]
+            priv = priv_flat[idx]
+            with torch.no_grad():
+                act_t, lp_t, val_t = model.act(
+                    obs.unsqueeze(0),
+                    mask_t.unsqueeze(0),
+                    privileged_x=priv.unsqueeze(0),
+                )
+            buf.add(
+                obs.numpy(),
+                mask_t.numpy(),
+                int(act_t.item()),
+                float(lp_t.item()),
+                1.0 if idx == 15 else 0.0,
+                float(val_t.item()),
+                idx == 15,
+                priv_obs=priv.numpy(),
+            )
+
+        # Capture priv_encoder params before update
+        assert model.priv_encoder is not None
+        before = [p.detach().clone() for p in model.priv_encoder.parameters()]
+        metrics = trainer.update(buf, last_value=0.0)
+        for key, value in metrics.items():
+            self.assertTrue(math.isfinite(value), msg=f"{key} is not finite: {value}")
+        after = list(model.priv_encoder.parameters())
+        self.assertTrue(any(not torch.equal(b, a) for b, a in zip(before, after)))
         self.assertTrue(
             any(
                 not torch.equal(before, after.detach())
@@ -843,6 +923,70 @@ class TrainPPOScriptTests(unittest.TestCase):
         metrics = trainer.update(buf, last_value=0.0)
         for key, value in metrics.items():
             self.assertTrue(math.isfinite(value), msg=f"{key} is not finite: {value}")
+
+    def test_pbrs_shaping_scale_zero_preserves_terminal_rewards(self) -> None:
+        s1 = _make_state(my_hp=1.0, opp_hp=1.0)
+        s2 = _make_state(my_hp=1.0, opp_hp=0.2)
+        non_term = compute_turn_reward(s1, s2, battle_finished=False, won=None, shaping_scale=0.0)
+        self.assertEqual(non_term, 0.0)
+        win_rew = compute_turn_reward(s1, s2, battle_finished=True, won=True, shaping_scale=0.0)
+        self.assertEqual(win_rew, 1.0)
+        loss_rew = compute_turn_reward(s1, s2, battle_finished=True, won=False, shaping_scale=0.0)
+        self.assertEqual(loss_rew, -1.0)
+        self.assertEqual(resolve_device("cpu"), "cpu")
+        self.assertIn(resolve_device("auto"), ("cpu", "cuda"))
+
+    def test_ppo_update_with_privileged_critic_and_priv_obs(self) -> None:
+        torch.manual_seed(21)
+        model = EntityTransformerNet(
+            d_model=32, n_heads=4, n_layers=1, use_privileged_critic=True
+        )
+        trainer = PPOTrainer(
+            model=model,
+            config=PPOConfig(lr=1e-3, epochs=1, batch_size=8, entropy_coef=0.01),
+            device="cpu",
+        )
+        buf = RolloutBuffer()
+        obs_batch = torch.rand(16, FEATURE_DIM)
+        moves_end = CONTEXT_DIM + MOVE_SLOTS * MOVE_FEAT_DIM
+        bench_end = moves_end + BENCH_SLOTS * BENCH_FEAT_DIM
+        obs_batch[:, CONTEXT_DIM:moves_end].reshape(16, MOVE_SLOTS, MOVE_FEAT_DIM)[:, :, 0] = 1.0
+        obs_batch[:, moves_end:bench_end].reshape(16, BENCH_SLOTS, BENCH_FEAT_DIM)[:, :, 0] = 1.0
+        priv_batch = torch.rand(16, PRIV_SLOTS, PRIV_FEAT_DIM)
+        priv_batch[:, :, 0] = 1.0
+        priv_flat = priv_batch.reshape(16, PRIV_DIM)
+        mask_t = torch.tensor(
+            [True, True, False, False, True, False, False, False, False],
+            dtype=torch.bool,
+        )
+        for idx in range(16):
+            obs = obs_batch[idx]
+            priv = priv_flat[idx]
+            with torch.no_grad():
+                act_t, lp_t, val_t = model.act(
+                    obs.unsqueeze(0),
+                    mask_t.unsqueeze(0),
+                    privileged_x=priv.unsqueeze(0),
+                )
+            buf.add(
+                obs.numpy(),
+                mask_t.numpy(),
+                int(act_t.item()),
+                float(lp_t.item()),
+                1.0 if idx == 15 else 0.0,
+                float(val_t.item()),
+                idx == 15,
+                priv_obs=priv.numpy(),
+            )
+
+        # Capture priv_encoder params before update
+        assert model.priv_encoder is not None
+        before = [p.detach().clone() for p in model.priv_encoder.parameters()]
+        metrics = trainer.update(buf, last_value=0.0)
+        for key, value in metrics.items():
+            self.assertTrue(math.isfinite(value), msg=f"{key} is not finite: {value}")
+        after = list(model.priv_encoder.parameters())
+        self.assertTrue(any(not torch.equal(b, a) for b, a in zip(before, after)))
 
 
 if __name__ == "__main__":

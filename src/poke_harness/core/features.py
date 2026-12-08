@@ -41,6 +41,8 @@ Legacy v2 layout (``FEATURE_DIM_V2 = 156``) is preserved via ``encode_battle_sta
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import numpy as np
 
 from poke_harness.core.state import (
@@ -50,6 +52,9 @@ from poke_harness.core.state import (
     MoveInfo,
     OpponentBenchPokemonState,
 )
+
+if TYPE_CHECKING:
+    from poke_env.battle import AbstractBattle
 
 STATUS_ORDER: tuple[str, ...] = ("PAR", "SLP", "FRZ", "BRN", "PSN")
 BOOST_ORDER: tuple[str, ...] = ("atk", "def", "spa", "spd", "spe")
@@ -96,6 +101,10 @@ BENCH_SLOTS: int = NUM_BENCH_SLOTS
 BENCH_FEAT_DIM: int = BENCH_FEATURE_DIM
 OPP_BENCH_SLOTS: int = NUM_OPP_BENCH_SLOTS
 OPP_BENCH_FEAT_DIM: int = OPP_BENCH_FEATURE_DIM
+
+PRIV_SLOTS: int = 6
+PRIV_FEAT_DIM: int = 10
+PRIV_DIM: int = PRIV_SLOTS * PRIV_FEAT_DIM
 
 FEATURE_DIM: int = (
     CONTEXT_DIM
@@ -320,3 +329,97 @@ def encode_battle_state_for_dim(state: BattleState, feature_dim: int) -> np.ndar
         f"Unsupported model feature_dim={feature_dim}. "
         f"Expected {FEATURE_DIM} (v3) or {FEATURE_DIM_V2} (v2)."
     )
+
+
+def _status_upper(pokemon: object) -> str:
+    status = getattr(pokemon, "status", None)
+    if status is None:
+        return ""
+    if hasattr(status, "name"):
+        return str(status.name).strip().upper()
+    return str(status).strip().upper()
+
+
+def encode_privileged_opponent_team(
+    my_battle: AbstractBattle | None,
+    opp_battle: AbstractBattle | None,
+) -> np.ndarray:
+    """Encode the opponent's true 6-Pokemon team (including unrevealed mons) for the asymmetric Critic."""
+    vec = np.zeros(PRIV_DIM, dtype=np.float32)
+    if opp_battle is None:
+        return vec
+
+    raw_team = list((getattr(opp_battle, "team", None) or {}).values())
+    if not raw_team:
+        return vec
+
+    opp_active = getattr(opp_battle, "active_pokemon", None)
+
+    def _sort_key(mon: object) -> tuple[bool, bool]:
+        is_act = (mon is opp_active) or bool(getattr(mon, "active", False))
+        is_fnt = bool(getattr(mon, "fainted", False))
+        return (not is_act, is_fnt)
+
+    ordered_team = sorted(raw_team, key=_sort_key)[:PRIV_SLOTS]
+
+    my_active = getattr(my_battle, "active_pokemon", None) if my_battle is not None else None
+    my_damaging_moves = (
+        [
+            m
+            for m in (getattr(my_active, "moves", None) or {}).values()
+            if getattr(m, "base_power", 0) > 0
+        ]
+        if my_active is not None
+        else []
+    )
+    my_valid_types = (
+        [t for t in (getattr(my_active, "types", None) or ()) if t is not None]
+        if my_active is not None
+        else []
+    )
+
+    for slot, mon in enumerate(ordered_team):
+        offset = slot * PRIV_FEAT_DIM
+        is_act = (mon is opp_active) or bool(getattr(mon, "active", False))
+        is_fnt = bool(getattr(mon, "fainted", False))
+        status_name = _status_upper(mon)
+
+        raw_level = getattr(mon, "level", None)
+        level = int(raw_level) if raw_level and int(raw_level) > 0 else 80
+        base_stats = getattr(mon, "base_stats", None) or {}
+        base_speed = int(base_stats.get("spe", 80))
+
+        if my_active is not None:
+            mon_types = [t for t in (getattr(mon, "types", None) or ()) if t is not None]
+            mon_moves = [
+                m
+                for m in (getattr(mon, "moves", None) or {}).values()
+                if getattr(m, "base_power", 0) > 0
+            ]
+            off_candidates = [float(my_active.damage_multiplier(t)) for t in mon_types]
+            off_candidates.extend(float(my_active.damage_multiplier(m)) for m in mon_moves)
+            offensive_vs_my_active = max(off_candidates, default=1.0)
+
+            if my_damaging_moves:
+                def_candidates = [float(mon.damage_multiplier(m)) for m in my_damaging_moves]
+            else:
+                def_candidates = [float(mon.damage_multiplier(t)) for t in my_valid_types]
+            defensive_vs_my_active = max(def_candidates, default=1.0)
+        else:
+            offensive_vs_my_active = 1.0
+            defensive_vs_my_active = 1.0
+
+        vec[offset] = 1.0
+        vec[offset + 1] = _clip01(float(getattr(mon, "current_hp_fraction", 0.0)))
+        vec[offset + 2] = 1.0 if is_fnt else 0.0
+        vec[offset + 3] = 1.0 if status_name in ("SLP", "FRZ") else 0.0
+        vec[offset + 4] = 1.0 if status_name == "PAR" else 0.0
+        vec[offset + 5] = 1.0 if is_act else 0.0
+        vec[offset + 6] = _clip01(float(level) / 100.0)
+        vec[offset + 7] = _clip01(float(base_speed) / 255.0)
+        vec[offset + 8] = _clip01(offensive_vs_my_active / 4.0)
+        vec[offset + 9] = _clip01(defensive_vs_my_active / 4.0)
+
+    np.nan_to_num(vec, copy=False, nan=0.0, posinf=1.0, neginf=0.0)
+    np.clip(vec, 0.0, 1.0, out=vec)
+    return vec

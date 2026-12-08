@@ -16,18 +16,24 @@ import torch.nn.functional as F
 from dotenv import load_dotenv
 from poke_env import AccountConfiguration, LocalhostServerConfiguration, ServerConfiguration
 from poke_env.battle import AbstractBattle, Move, Pokemon
-from poke_env.player import SimpleHeuristicsPlayer
+from poke_env.player import Player, SimpleHeuristicsPlayer
 from poke_env.player.battle_order import BattleOrder
 
 from poke_harness.agents.nn_model import (
     EntityTransformerNet,
     PolicyNet,
     SlotActorCriticNet,
+    load_checkpoint,
     save_checkpoint,
 )
-from poke_harness.core.actions import get_action_mask
-from poke_harness.core.features import encode_battle_state
+from poke_harness.core.actions import action_index_to_order, get_action_mask
+from poke_harness.core.features import (
+    encode_battle_state,
+    encode_battle_state_for_dim,
+    encode_privileged_opponent_team,
+)
 from poke_harness.core.state import extract_battle_state
+from poke_harness.training.ppo import resolve_device
 
 DEFAULT_BATTLE_FORMAT = "gen1randombattle"
 
@@ -115,16 +121,69 @@ def compute_masked_bc_loss(
     return policy_loss, entropy
 
 
+def compute_masked_kl_distill_loss(
+    student_logits: torch.Tensor,
+    masks: torch.Tensor,
+    teacher_probs: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute masked KL-distillation cross-entropy, KL divergence, and student entropy.
+
+    Illegal actions receive exact ``0.0`` target probability and gradient via ``torch.where``.
+    """
+    bool_masks = masks.to(device=student_logits.device, dtype=torch.bool)
+    masked_logits = student_logits.masked_fill(~bool_masks, -1e9)
+    log_probs = F.log_softmax(masked_logits, dim=-1)
+    student_probs = torch.exp(log_probs)
+
+    safe_t_probs = torch.where(
+        bool_masks,
+        teacher_probs.to(device=student_logits.device, dtype=student_logits.dtype),
+        torch.zeros_like(log_probs),
+    )
+    safe_t_probs = safe_t_probs / safe_t_probs.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+
+    ce_per_sample = -torch.where(
+        bool_masks, safe_t_probs * log_probs, torch.zeros_like(log_probs)
+    ).sum(dim=-1)
+    ce_loss = ce_per_sample.mean()
+
+    positive_t = bool_masks & (safe_t_probs > 0.0)
+    t_log_probs = torch.where(
+        positive_t,
+        torch.log(safe_t_probs.clamp(min=1e-12)),
+        torch.zeros_like(log_probs),
+    )
+    kl_per_sample = torch.where(
+        positive_t,
+        safe_t_probs * (t_log_probs - log_probs),
+        torch.zeros_like(log_probs),
+    ).sum(dim=-1)
+    kl_div = kl_per_sample.mean().clamp(min=0.0)
+
+    ent_per_sample = -torch.where(
+        bool_masks, student_probs * log_probs, torch.zeros_like(log_probs)
+    ).sum(dim=-1)
+    student_entropy = ent_per_sample.mean()
+    return ce_loss, kl_div, student_entropy
+
+
 class BCCollectorPlayer(SimpleHeuristicsPlayer):
     """SimpleHeuristicsPlayer that records legal decision trajectories per battle."""
 
     def __init__(self, gamma: float = 0.99, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.gamma = float(gamma)
-        self._active_episodes: dict[str, list[tuple[np.ndarray, np.ndarray, int]]] = {}
+        self._opponent: Player | None = None
+        self._active_episodes: dict[
+            str, list[tuple[np.ndarray, np.ndarray, np.ndarray, int]]
+        ] = {}
         self.completed_episodes: list[
-            list[tuple[np.ndarray, np.ndarray, int, float]]
+            list[tuple[np.ndarray, np.ndarray, np.ndarray, int, float]]
         ] = []
+
+    def set_opponent(self, opponent: Player | None) -> None:
+        """Store opponent reference for privileged team encoding."""
+        self._opponent = opponent
 
     def choose_move(self, battle: AbstractBattle) -> BattleOrder:
         order = super().choose_move(battle)
@@ -134,8 +193,14 @@ class BCCollectorPlayer(SimpleHeuristicsPlayer):
             if mask.sum() > 1 and action_idx is not None and mask[action_idx]:
                 state = extract_battle_state(battle)
                 obs = encode_battle_state(state)
+                opp_battle = (
+                    self._opponent.battles.get(battle.battle_tag)
+                    if self._opponent is not None
+                    else None
+                )
+                priv_obs = encode_privileged_opponent_team(battle, opp_battle)
                 self._active_episodes.setdefault(battle.battle_tag, []).append(
-                    (obs, mask, int(action_idx))
+                    (obs, priv_obs, mask, int(action_idx))
                 )
         return order
 
@@ -147,33 +212,131 @@ class BCCollectorPlayer(SimpleHeuristicsPlayer):
             episode = [
                 (
                     obs,
+                    priv_obs,
                     mask,
                     action_idx,
                     float(terminal_val * (self.gamma ** (total_steps - 1 - turn_step))),
                 )
-                for turn_step, (obs, mask, action_idx) in enumerate(steps)
+                for turn_step, (obs, priv_obs, mask, action_idx) in enumerate(steps)
+            ]
+            self.completed_episodes.append(episode)
+        super()._battle_finished_callback(battle)
+
+
+class NNDistillCollectorPlayer(Player):
+    """Frozen NN teacher player that records soft policy distributions for KL distillation."""
+
+    def __init__(
+        self,
+        teacher: PolicyNet,
+        *,
+        distill_temp: float = 1.15,
+        gamma: float = 0.99,
+        device: str = "cpu",
+        **kwargs: Any,
+    ) -> None:
+        self.teacher = teacher
+        self.distill_temp = float(distill_temp)
+        self.gamma = float(gamma)
+        self.device = torch.device(device)
+        self._opponent: Player | None = None
+        self._active_episodes: dict[
+            str, list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]
+        ] = {}
+        self.completed_episodes: list[
+            list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]]
+        ] = []
+        super().__init__(**kwargs)
+
+    def set_opponent(self, opponent: Player | None) -> None:
+        """Store opponent reference for privileged team encoding."""
+        self._opponent = opponent
+
+    def choose_move(self, battle: AbstractBattle) -> BattleOrder:
+        mask = np.asarray(get_action_mask(battle), dtype=bool)
+        if not mask.any():
+            return self.choose_random_move(battle)
+
+        state = extract_battle_state(battle)
+        t_obs = encode_battle_state_for_dim(state, self.teacher.feature_dim)
+        with torch.no_grad():
+            t_obs_t = torch.as_tensor(
+                t_obs, dtype=torch.float32, device=self.device
+            ).unsqueeze(0)
+            t_mask_t = torch.as_tensor(
+                mask, dtype=torch.bool, device=self.device
+            ).unsqueeze(0)
+            t_logits, _ = self.teacher(t_obs_t)
+            masked_t_logits = t_logits.masked_fill(~t_mask_t, -1e9)
+            action_idx = int(masked_t_logits.argmax(dim=-1).item())
+            t_probs_t = F.softmax(masked_t_logits / self.distill_temp, dim=-1)
+            t_probs_t = torch.where(t_mask_t, t_probs_t, torch.zeros_like(t_probs_t))
+            t_probs = t_probs_t.squeeze(0).detach().cpu().numpy().astype(np.float32)
+
+        if (
+            battle.active_pokemon is not None
+            and battle.opponent_active_pokemon is not None
+            and mask.sum() > 1
+        ):
+            obs_student = encode_battle_state(state)
+            opp_battle = (
+                self._opponent.battles.get(battle.battle_tag)
+                if self._opponent is not None
+                else None
+            )
+            priv_obs = encode_privileged_opponent_team(battle, opp_battle)
+            self._active_episodes.setdefault(battle.battle_tag, []).append(
+                (obs_student, priv_obs, mask, t_probs)
+            )
+
+        return action_index_to_order(battle, action_idx)
+
+    def _battle_finished_callback(self, battle: AbstractBattle) -> None:
+        steps = self._active_episodes.pop(battle.battle_tag, [])
+        if steps and battle.won is not None:
+            terminal_val = 1.0 if battle.won else -1.0
+            total_steps = len(steps)
+            episode = [
+                (
+                    obs,
+                    priv_obs,
+                    mask,
+                    t_probs,
+                    float(terminal_val * (self.gamma ** (total_steps - 1 - turn_step))),
+                )
+                for turn_step, (obs, priv_obs, mask, t_probs) in enumerate(steps)
             ]
             self.completed_episodes.append(episode)
         super()._battle_finished_callback(battle)
 
 
 def _episodes_to_tensors(
-    episodes: list[list[tuple[np.ndarray, np.ndarray, int, float]]],
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    episodes: list[list[tuple[np.ndarray, np.ndarray, np.ndarray, Any, float]]],
+    *,
+    is_distill: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     obs_list: list[np.ndarray] = []
+    priv_list: list[np.ndarray] = []
     mask_list: list[np.ndarray] = []
-    act_list: list[int] = []
+    target_list: list[Any] = []
     ret_list: list[float] = []
     for ep in episodes:
-        for obs, mask, act, ret in ep:
+        for obs, priv_obs, mask, target, ret in ep:
             obs_list.append(obs)
+            priv_list.append(priv_obs)
             mask_list.append(mask)
-            act_list.append(act)
+            target_list.append(target)
             ret_list.append(ret)
+    target_tensor = (
+        torch.as_tensor(np.stack(target_list), dtype=torch.float32)
+        if is_distill
+        else torch.as_tensor(target_list, dtype=torch.int64)
+    )
     return (
         torch.as_tensor(np.stack(obs_list), dtype=torch.float32),
+        torch.as_tensor(np.stack(priv_list), dtype=torch.float32),
         torch.as_tensor(np.stack(mask_list), dtype=torch.bool),
-        torch.as_tensor(act_list, dtype=torch.int64),
+        target_tensor,
         torch.as_tensor(ret_list, dtype=torch.float32),
     )
 
@@ -182,7 +345,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     load_dotenv()
     default_port = int(os.environ.get("SHOWDOWN_PORT", "8001"))
     parser = argparse.ArgumentParser(
-        description="Pretrain SlotActorCriticNet via Behavioral Cloning from SimpleHeuristicsPlayer."
+        description="Pretrain SlotActorCriticNet or EntityTransformerNet via BC or KL distillation."
     )
     parser.add_argument("--episodes", type=int, default=1000)
     parser.add_argument("--max-concurrent", type=int, default=8)
@@ -199,82 +362,208 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--save-path", type=str, default="models/nn_slot_v2_bc.pt")
     parser.add_argument("--port", type=int, default=default_port)
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--teacher",
+        type=str,
+        default="heuristic",
+        help="Teacher source: 'heuristic' or 'nn:<checkpoint_path>' (default: 'heuristic').",
+    )
+    parser.add_argument(
+        "--distill-temp",
+        type=float,
+        default=1.15,
+        help="Softmax temperature for NN teacher distillation (default: 1.15).",
+    )
+    parser.add_argument(
+        "--privileged-critic",
+        action="store_true",
+        default=False,
+        help="Enable asymmetric privileged Critic on EntityTransformerNet student.",
+    )
+    parser.add_argument(
+        "--heuristic-mix",
+        type=float,
+        default=0.25,
+        help="Fraction of NN teacher episodes played against SimpleHeuristicsPlayer (default: 0.25).",
+    )
+    parser.add_argument(
+        "--device",
+        type=str,
+        choices=("auto", "cpu", "cuda"),
+        default="auto",
+        help="Training device ('auto', 'cpu', or 'cuda', default: 'auto').",
+    )
+    args = parser.parse_args(argv)
+    if args.teacher != "heuristic" and not (
+        args.teacher.startswith("nn:") and len(args.teacher) > 3
+    ):
+        parser.error("--teacher must be 'heuristic' or 'nn:<checkpoint_path>'.")
+    if args.distill_temp <= 0.0:
+        parser.error("--distill-temp must be > 0.0.")
+    if not (0.0 <= args.heuristic_mix <= 1.0):
+        parser.error("--heuristic-mix must be between 0.0 and 1.0.")
+    return args
 
 
-async def _collect_episodes(args: argparse.Namespace) -> list[
-    list[tuple[np.ndarray, np.ndarray, int, float]]
-]:
+async def _collect_episodes(
+    args: argparse.Namespace,
+    *,
+    device: str = "cpu",
+) -> list[list[tuple[np.ndarray, np.ndarray, np.ndarray, Any, float]]]:
     server_config = ServerConfiguration(
         websocket_url=f"ws://localhost:{args.port}/showdown/websocket",
         authentication_url=LocalhostServerConfiguration.authentication_url,
     )
-    acc1 = AccountConfiguration(f"bc1_{uuid.uuid4().hex[:8]}", None)
-    acc2 = AccountConfiguration(f"bc2_{uuid.uuid4().hex[:8]}", None)
+    if args.teacher == "heuristic":
+        acc1 = AccountConfiguration(f"bc1_{uuid.uuid4().hex[:8]}", None)
+        acc2 = AccountConfiguration(f"bc2_{uuid.uuid4().hex[:8]}", None)
 
-    player1 = BCCollectorPlayer(
-        gamma=args.gamma,
-        battle_format=DEFAULT_BATTLE_FORMAT,
-        server_configuration=server_config,
-        account_configuration=acc1,
-        max_concurrent_battles=args.max_concurrent,
-    )
-    player2 = BCCollectorPlayer(
-        gamma=args.gamma,
-        battle_format=DEFAULT_BATTLE_FORMAT,
-        server_configuration=server_config,
-        account_configuration=acc2,
-        max_concurrent_battles=args.max_concurrent,
-    )
-    await player1.battle_against(player2, n_battles=args.episodes)
-    return player1.completed_episodes + player2.completed_episodes
+        player1 = BCCollectorPlayer(
+            gamma=args.gamma,
+            battle_format=DEFAULT_BATTLE_FORMAT,
+            server_configuration=server_config,
+            account_configuration=acc1,
+            max_concurrent_battles=args.max_concurrent,
+        )
+        player2 = BCCollectorPlayer(
+            gamma=args.gamma,
+            battle_format=DEFAULT_BATTLE_FORMAT,
+            server_configuration=server_config,
+            account_configuration=acc2,
+            max_concurrent_battles=args.max_concurrent,
+        )
+        player1.set_opponent(player2)
+        player2.set_opponent(player1)
+        await player1.battle_against(player2, n_battles=args.episodes)
+        return player1.completed_episodes + player2.completed_episodes
+
+    ckpt_path = args.teacher[3:]
+    teacher_model = load_checkpoint(ckpt_path, device=device)
+    teacher_model.eval()
+    for param in teacher_model.parameters():
+        param.requires_grad_(False)
+
+    n_heur = int(round(args.episodes * args.heuristic_mix))
+    n_self = args.episodes - n_heur
+    episodes: list[list[tuple[np.ndarray, np.ndarray, np.ndarray, Any, float]]] = []
+
+    if n_heur > 0:
+        acc_t = AccountConfiguration(f"dtH_{uuid.uuid4().hex[:8]}", None)
+        acc_h = AccountConfiguration(f"dhO_{uuid.uuid4().hex[:8]}", None)
+        heur_teacher = NNDistillCollectorPlayer(
+            teacher=teacher_model,
+            distill_temp=args.distill_temp,
+            gamma=args.gamma,
+            device=device,
+            battle_format=DEFAULT_BATTLE_FORMAT,
+            server_configuration=server_config,
+            account_configuration=acc_t,
+            max_concurrent_battles=args.max_concurrent,
+        )
+        heur_opp = SimpleHeuristicsPlayer(
+            battle_format=DEFAULT_BATTLE_FORMAT,
+            server_configuration=server_config,
+            account_configuration=acc_h,
+            max_concurrent_battles=args.max_concurrent,
+        )
+        heur_teacher.set_opponent(heur_opp)
+        await heur_teacher.battle_against(heur_opp, n_battles=n_heur)
+        episodes.extend(heur_teacher.completed_episodes)
+
+    if n_self > 0:
+        acc_s1 = AccountConfiguration(f"dt1_{uuid.uuid4().hex[:8]}", None)
+        acc_s2 = AccountConfiguration(f"dt2_{uuid.uuid4().hex[:8]}", None)
+        self_p1 = NNDistillCollectorPlayer(
+            teacher=teacher_model,
+            distill_temp=args.distill_temp,
+            gamma=args.gamma,
+            device=device,
+            battle_format=DEFAULT_BATTLE_FORMAT,
+            server_configuration=server_config,
+            account_configuration=acc_s1,
+            max_concurrent_battles=args.max_concurrent,
+        )
+        self_p2 = NNDistillCollectorPlayer(
+            teacher=teacher_model,
+            distill_temp=args.distill_temp,
+            gamma=args.gamma,
+            device=device,
+            battle_format=DEFAULT_BATTLE_FORMAT,
+            server_configuration=server_config,
+            account_configuration=acc_s2,
+            max_concurrent_battles=args.max_concurrent,
+        )
+        self_p1.set_opponent(self_p2)
+        self_p2.set_opponent(self_p1)
+        await self_p1.battle_against(self_p2, n_battles=n_self)
+        episodes.extend(self_p1.completed_episodes + self_p2.completed_episodes)
+
+    return episodes
 
 
 def _evaluate(
     model: PolicyNet,
     obs: torch.Tensor,
+    priv_obs: torch.Tensor,
     masks: torch.Tensor,
-    actions: torch.Tensor,
+    targets: torch.Tensor,
     returns: torch.Tensor,
     batch_size: int,
     label_smoothing: float,
+    *,
+    is_distill: bool,
+    device: str,
 ) -> dict[str, float]:
     model.eval()
     n = obs.shape[0]
     total_loss_sum = 0.0
     policy_loss_sum = 0.0
+    kl_sum = 0.0
     value_loss_sum = 0.0
     entropy_sum = 0.0
     correct = 0
+    use_priv = isinstance(model, EntityTransformerNet) and model.use_privileged_critic
 
     with torch.no_grad():
         for start in range(0, n, batch_size):
             end = min(start + batch_size, n)
-            b_obs = obs[start:end]
-            b_masks = masks[start:end]
-            b_actions = actions[start:end]
-            b_returns = returns[start:end]
+            b_obs = obs[start:end].to(device)
+            b_priv = priv_obs[start:end].to(device) if use_priv else None
+            b_masks = masks[start:end].to(device)
+            b_targets = targets[start:end].to(device)
+            b_returns = returns[start:end].to(device)
             bs = end - start
 
-            logits, values = model(b_obs)
-            policy_loss, entropy = compute_masked_bc_loss(
-                logits, b_masks, b_actions, label_smoothing
-            )
+            logits, values = model(b_obs, privileged_x=b_priv)
+            if is_distill:
+                policy_loss, kl_div, entropy = compute_masked_kl_distill_loss(
+                    logits, b_masks, b_targets
+                )
+                target_actions = b_targets.argmax(dim=-1)
+            else:
+                policy_loss, entropy = compute_masked_bc_loss(
+                    logits, b_masks, b_targets, label_smoothing
+                )
+                kl_div = torch.zeros((), device=logits.device, dtype=logits.dtype)
+                target_actions = b_targets
+
             value_loss = F.mse_loss(values, b_returns)
             loss = policy_loss + 0.5 * value_loss
 
             masked_logits = logits.masked_fill(~b_masks, -1e9)
             preds = masked_logits.argmax(dim=-1)
-            correct += int((preds == b_actions).sum().item())
+            correct += int((preds == target_actions).sum().item())
 
             total_loss_sum += float(loss.item()) * bs
             policy_loss_sum += float(policy_loss.item()) * bs
+            kl_sum += float(kl_div.item()) * bs
             value_loss_sum += float(value_loss.item()) * bs
             entropy_sum += float(entropy.item()) * bs
 
     return {
         "val_loss": total_loss_sum / n,
         "val_policy_loss": policy_loss_sum / n,
+        "val_kl": kl_sum / n,
         "val_value_loss": value_loss_sum / n,
         "val_entropy": entropy_sum / n,
         "val_top1_acc": correct / n,
@@ -283,21 +572,27 @@ def _evaluate(
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
+    device = resolve_device(args.device)
+    print(f"Using device: {device}", flush=True)
+    is_distill = args.teacher != "heuristic"
+
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
 
     t0 = time.monotonic()
     print(
-        f"Collecting {args.episodes} self-play heuristic battles "
-        f"(max_concurrent={args.max_concurrent}, port={args.port})..."
+        f"Collecting {args.episodes} battles (teacher={args.teacher}, "
+        f"max_concurrent={args.max_concurrent}, port={args.port})...",
+        flush=True,
     )
-    episodes = asyncio.run(_collect_episodes(args))
+    episodes = asyncio.run(_collect_episodes(args, device=device))
     collect_elapsed = time.monotonic() - t0
     total_transitions = sum(len(ep) for ep in episodes)
     print(
         f"Collected {len(episodes)} trajectories / {total_transitions} decision transitions "
-        f"in {collect_elapsed:.1f}s."
+        f"in {collect_elapsed:.1f}s.",
+        flush=True,
     )
     if len(episodes) < 2 or total_transitions == 0:
         raise RuntimeError("Insufficient BC data collected.")
@@ -310,11 +605,16 @@ def main(argv: list[str] | None = None) -> None:
     train_eps = [episodes[i] for i in range(len(episodes)) if i not in val_idx]
     val_eps = [episodes[i] for i in range(len(episodes)) if i in val_idx]
 
-    train_obs, train_masks, train_actions, train_returns = _episodes_to_tensors(train_eps)
-    val_obs, val_masks, val_actions, val_returns = _episodes_to_tensors(val_eps)
+    train_obs, train_priv, train_masks, train_targets, train_returns = (
+        _episodes_to_tensors(train_eps, is_distill=is_distill)
+    )
+    val_obs, val_priv, val_masks, val_targets, val_returns = _episodes_to_tensors(
+        val_eps, is_distill=is_distill
+    )
     print(
         f"Split: train={len(train_eps)} episodes ({train_obs.shape[0]} transitions), "
-        f"val={len(val_eps)} episodes ({val_obs.shape[0]} transitions)"
+        f"val={len(val_eps)} episodes ({val_obs.shape[0]} transitions)",
+        flush=True,
     )
 
     if args.arch == "transformer":
@@ -322,14 +622,16 @@ def main(argv: list[str] | None = None) -> None:
             d_model=args.hidden_dim,
             n_heads=args.n_heads,
             n_layers=args.n_layers,
-        )
+            use_privileged_critic=args.privileged_critic,
+        ).to(device)
     else:
-        model = SlotActorCriticNet(hidden_dim=args.hidden_dim)
+        model = SlotActorCriticNet(hidden_dim=args.hidden_dim).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
 
     best_val_loss = float("inf")
     n_train = train_obs.shape[0]
     train_start = time.monotonic()
+    use_priv = isinstance(model, EntityTransformerNet) and model.use_privileged_critic
 
     for epoch in range(1, args.epochs + 1):
         model.train()
@@ -337,15 +639,21 @@ def main(argv: list[str] | None = None) -> None:
         train_loss_sum = 0.0
         for start in range(0, n_train, args.batch_size):
             idx = order[start : start + args.batch_size]
-            b_obs = train_obs[idx]
-            b_masks = train_masks[idx]
-            b_actions = train_actions[idx]
-            b_returns = train_returns[idx]
+            b_obs = train_obs[idx].to(device)
+            b_priv = train_priv[idx].to(device) if use_priv else None
+            b_masks = train_masks[idx].to(device)
+            b_targets = train_targets[idx].to(device)
+            b_returns = train_returns[idx].to(device)
 
-            logits, values = model(b_obs)
-            policy_loss, _ = compute_masked_bc_loss(
-                logits, b_masks, b_actions, args.label_smoothing
-            )
+            logits, values = model(b_obs, privileged_x=b_priv)
+            if is_distill:
+                policy_loss, _, _ = compute_masked_kl_distill_loss(
+                    logits, b_masks, b_targets
+                )
+            else:
+                policy_loss, _ = compute_masked_bc_loss(
+                    logits, b_masks, b_targets, args.label_smoothing
+                )
             value_loss = F.mse_loss(values, b_returns)
             loss = policy_loss + 0.5 * value_loss
 
@@ -360,11 +668,14 @@ def main(argv: list[str] | None = None) -> None:
         val_metrics = _evaluate(
             model,
             val_obs,
+            val_priv,
             val_masks,
-            val_actions,
+            val_targets,
             val_returns,
             args.batch_size,
             args.label_smoothing,
+            is_distill=is_distill,
+            device=device,
         )
         elapsed = time.monotonic() - train_start
         improved = ""
@@ -373,14 +684,17 @@ def main(argv: list[str] | None = None) -> None:
             save_checkpoint(args.save_path, model)
             improved = " [saved]"
 
+        kl_str = f"val_kl={val_metrics['val_kl']:.4f} | " if is_distill else ""
         print(
             f"Epoch {epoch:02d}/{args.epochs:02d} | "
             f"train_loss={train_loss:.4f} | "
             f"val_loss={val_metrics['val_loss']:.4f} | "
             f"val_top1_acc={val_metrics['val_top1_acc']:.4f} | "
+            f"{kl_str}"
             f"val_entropy={val_metrics['val_entropy']:.4f} | "
             f"val_value_loss={val_metrics['val_value_loss']:.4f} | "
-            f"elapsed={elapsed:.1f}s{improved}"
+            f"elapsed={elapsed:.1f}s{improved}",
+            flush=True,
         )
 
 

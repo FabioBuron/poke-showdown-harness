@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from poke_harness.agents.nn_model import PolicyNet
+from poke_harness.core.features import PRIV_DIM
 from poke_harness.core.state import BattleState
 
 # PBRS audit constants:
@@ -63,19 +64,37 @@ def compute_board_potential(state: BattleState) -> float:
     return float(max(-_POTENTIAL_CLIP, min(_POTENTIAL_CLIP, potential)))
 
 
+def resolve_device(device: str) -> str:
+    """Resolve ``'auto'``, ``'cpu'``, or ``'cuda'`` into a concrete PyTorch device string."""
+    if device == "auto":
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    if device == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("Requested device='cuda', but CUDA is not available.")
+        return "cuda"
+    if device == "cpu":
+        return "cpu"
+    raise ValueError(f"Unsupported device={device!r}; expected 'auto', 'cpu', or 'cuda'.")
+
+
 def compute_turn_reward(
     prev_state: BattleState | None,
     curr_state: BattleState,
     battle_finished: bool,
     won: bool | None,
     shaping_weight: float = 1.0,
+    shaping_scale: float = 1.0,
 ) -> float:
     """Compute PBRS-shaped turn reward plus terminal win/loss signal."""
     # Absorbing terminal potential Phi(s_T) = 0.0 (Ng, Harada & Russell 1999)
     # prevents double-counting the final KO with the terminal +-1.0 reward.
     if prev_state is not None:
         curr_potential = 0.0 if battle_finished else compute_board_potential(curr_state)
-        shaping = shaping_weight * (curr_potential - compute_board_potential(prev_state))
+        shaping = (
+            shaping_weight
+            * shaping_scale
+            * (curr_potential - compute_board_potential(prev_state))
+        )
     else:
         shaping = 0.0
     if battle_finished and won is True:
@@ -113,6 +132,7 @@ class RolloutBatch:
     old_log_probs: torch.Tensor
     returns: torch.Tensor
     advantages: torch.Tensor
+    priv_obs: torch.Tensor | None = None
 
 
 class RolloutBuffer:
@@ -120,6 +140,7 @@ class RolloutBuffer:
 
     def __init__(self) -> None:
         self._obs: list[np.ndarray] = []
+        self._priv_obs: list[np.ndarray | None] = []
         self._masks: list[np.ndarray] = []
         self._actions: list[int] = []
         self._log_probs: list[float] = []
@@ -138,9 +159,13 @@ class RolloutBuffer:
         reward: float,
         value: float,
         done: bool,
+        priv_obs: np.ndarray | None = None,
     ) -> None:
         """Append a single transition to the rollout buffer."""
         self._obs.append(np.asarray(obs, dtype=np.float32))
+        self._priv_obs.append(
+            None if priv_obs is None else np.asarray(priv_obs, dtype=np.float32)
+        )
         self._masks.append(np.asarray(mask, dtype=bool))
         self._actions.append(int(action))
         self._log_probs.append(float(log_prob))
@@ -156,6 +181,7 @@ class RolloutBuffer:
     def clear(self) -> None:
         """Remove all stored transitions and cached GAE arrays."""
         self._obs.clear()
+        self._priv_obs.clear()
         self._masks.clear()
         self._actions.clear()
         self._log_probs.clear()
@@ -215,6 +241,16 @@ class RolloutBuffer:
             return
 
         obs_arr = np.stack(self._obs).astype(np.float32, copy=False)
+        has_priv = any(p is not None for p in self._priv_obs)
+        if has_priv:
+            priv_arr = np.stack(
+                [
+                    np.zeros(PRIV_DIM, dtype=np.float32) if p is None else p
+                    for p in self._priv_obs
+                ]
+            ).astype(np.float32, copy=False)
+        else:
+            priv_arr = None
         masks_arr = np.stack(self._masks).astype(bool, copy=False)
         actions_arr = np.asarray(self._actions, dtype=np.int64)
         log_probs_arr = np.asarray(self._log_probs, dtype=np.float32)
@@ -232,6 +268,11 @@ class RolloutBuffer:
                 returns=torch.as_tensor(self.returns[batch_idx], dtype=torch.float32),
                 advantages=torch.as_tensor(
                     self.advantages[batch_idx], dtype=torch.float32
+                ),
+                priv_obs=(
+                    torch.as_tensor(priv_arr[batch_idx], dtype=torch.float32)
+                    if priv_arr is not None
+                    else None
                 ),
             )
 
@@ -285,9 +326,14 @@ class PPOTrainer:
                 old_log_probs = batch.old_log_probs.to(self.device)
                 returns = batch.returns.to(self.device)
                 advantages = batch.advantages.to(self.device)
+                privileged_x = (
+                    batch.priv_obs.to(self.device)
+                    if batch.priv_obs is not None
+                    else None
+                )
 
                 log_probs, entropy, values = self.model.evaluate_actions(
-                    obs, masks, actions
+                    obs, masks, actions, privileged_x=privileged_x
                 )
                 ratio = torch.exp(log_probs - old_log_probs)
                 surr1 = ratio * advantages

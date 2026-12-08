@@ -19,6 +19,8 @@ from poke_harness.core.features import (
     MOVE_SLOTS,
     OPP_BENCH_FEAT_DIM,
     OPP_BENCH_SLOTS,
+    PRIV_FEAT_DIM,
+    PRIV_SLOTS,
 )
 
 
@@ -84,9 +86,10 @@ class _ActorCriticBase(nn.Module):
         self,
         x: torch.Tensor,
         action_mask: torch.Tensor,
+        privileged_x: torch.Tensor | None = None,
     ) -> Categorical:
         """Compute masked ``Categorical`` action distribution for observations ``x``."""
-        logits, _ = self.forward(x)
+        logits, _ = self.forward(x, privileged_x=privileged_x)
         return Categorical(logits=self._mask_logits(logits, action_mask))
 
     def act(
@@ -94,9 +97,10 @@ class _ActorCriticBase(nn.Module):
         x: torch.Tensor,
         action_mask: torch.Tensor,
         deterministic: bool = False,
+        privileged_x: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Select actions, log-probabilities, and state values in a single forward pass."""
-        logits, value = self.forward(x)
+        logits, value = self.forward(x, privileged_x=privileged_x)
         masked_logits = self._mask_logits(logits, action_mask)
         dist = Categorical(logits=masked_logits)
         if deterministic:
@@ -111,9 +115,10 @@ class _ActorCriticBase(nn.Module):
         x: torch.Tensor,
         action_mask: torch.Tensor,
         actions: torch.Tensor,
+        privileged_x: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Evaluate log-probabilities, distribution entropy, and state values for actions."""
-        logits, values = self.forward(x)
+        logits, values = self.forward(x, privileged_x=privileged_x)
         masked_logits = self._mask_logits(logits, action_mask)
         dist = Categorical(logits=masked_logits)
         return dist.log_prob(actions), dist.entropy(), values
@@ -147,8 +152,13 @@ class ActorCriticNet(_ActorCriticBase):
         self.actor_head = _ortho_linear(in_dim, action_dim, gain=0.01)
         self.critic_head = _ortho_linear(in_dim, 1, gain=1.0)
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(
+        self,
+        x: torch.Tensor,
+        privileged_x: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return raw policy logits ``(B, action_dim)`` and state values ``(B,)``."""
+        del privileged_x
         features = self.trunk(x)
         logits = self.actor_head(features)
         value = self.critic_head(features).squeeze(-1)
@@ -224,8 +234,13 @@ class SlotActorCriticNet(_ActorCriticBase):
             _ortho_linear(hidden_dim, 1, gain=1.0),
         )
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(
+        self,
+        x: torch.Tensor,
+        privileged_x: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return raw policy logits and state values for 1D or batched 2D observations."""
+        del privileged_x
         squeeze_output = x.ndim == 1
         if squeeze_output:
             x = x.unsqueeze(0)
@@ -301,6 +316,9 @@ class EntityTransformerNet(_ActorCriticBase):
         bench_dim: int = BENCH_FEAT_DIM,
         opp_bench_slots: int = OPP_BENCH_SLOTS,
         opp_bench_dim: int = OPP_BENCH_FEAT_DIM,
+        use_privileged_critic: bool = False,
+        priv_slots: int = PRIV_SLOTS,
+        priv_dim: int = PRIV_FEAT_DIM,
     ) -> None:
         super().__init__()
         if d_model <= 0:
@@ -314,6 +332,10 @@ class EntityTransformerNet(_ActorCriticBase):
         resolved_ffn_dim = 2 * d_model if ffn_dim is None else ffn_dim
         if resolved_ffn_dim <= 0:
             raise ValueError("ffn_dim must be positive")
+        if priv_slots <= 0:
+            raise ValueError("priv_slots must be positive")
+        if priv_dim <= 0:
+            raise ValueError("priv_dim must be positive")
 
         self.d_model = d_model
         self.n_heads = n_heads
@@ -326,6 +348,9 @@ class EntityTransformerNet(_ActorCriticBase):
         self.bench_dim = bench_dim
         self.opp_bench_slots = opp_bench_slots
         self.opp_bench_dim = opp_bench_dim
+        self.use_privileged_critic = use_privileged_critic
+        self.priv_slots = priv_slots
+        self.priv_dim = priv_dim
         self.input_dim = (
             context_dim
             + move_slots * move_dim
@@ -398,13 +423,28 @@ class EntityTransformerNet(_ActorCriticBase):
             nn.GELU(),
             _ortho_linear(d_model, 1, gain=0.01),
         )
+        if use_privileged_critic:
+            self.priv_encoder: nn.Module | None = nn.Sequential(
+                _zero_bias_linear(priv_dim, d_model),
+                nn.LayerNorm(d_model),
+                nn.GELU(),
+                _zero_bias_linear(d_model, d_model),
+            )
+            critic_in_dim = 5 * d_model
+        else:
+            self.priv_encoder = None
+            critic_in_dim = 4 * d_model
         self.critic_head = nn.Sequential(
-            _zero_bias_linear(4 * d_model, d_model),
+            _zero_bias_linear(critic_in_dim, d_model),
             nn.GELU(),
             _ortho_linear(d_model, 1, gain=1.0),
         )
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(
+        self,
+        x: torch.Tensor,
+        privileged_x: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return raw policy logits and state values for 1D or batched 2D observations."""
         squeeze_output = x.ndim == 1
         if squeeze_output:
@@ -462,7 +502,21 @@ class EntityTransformerNet(_ActorCriticBase):
         move_pool = _masked_mean_pool(move_out, move_exists)
         bench_pool = _masked_mean_pool(bench_out, bench_exists)
         opp_pool = _masked_mean_pool(opp_out, opp_exists)
-        critic_in = torch.cat([ctx_out, move_pool, bench_pool, opp_pool], dim=-1)
+        if self.use_privileged_critic:
+            assert self.priv_encoder is not None
+            if privileged_x is None:
+                priv_pool = torch.zeros_like(ctx_out)
+            else:
+                priv_tensor = privileged_x
+                if priv_tensor.ndim == 1:
+                    priv_tensor = priv_tensor.unsqueeze(0)
+                priv_tensor = priv_tensor.to(device=x.device, dtype=x.dtype)
+                priv_in = priv_tensor.reshape(batch_size, self.priv_slots, self.priv_dim)
+                priv_exists = priv_in[:, :, 0] > 0.5
+                priv_pool = _masked_mean_pool(self.priv_encoder(priv_in), priv_exists)
+            critic_in = torch.cat([ctx_out, move_pool, bench_pool, opp_pool, priv_pool], dim=-1)
+        else:
+            critic_in = torch.cat([ctx_out, move_pool, bench_pool, opp_pool], dim=-1)
         value = self.critic_head(critic_in).squeeze(-1)
 
         if squeeze_output:
@@ -474,9 +528,10 @@ PolicyNet = ActorCriticNet | SlotActorCriticNet | EntityTransformerNet
 
 
 def save_checkpoint(path: str | Path, model: PolicyNet) -> None:
-    """Save model architecture config and state dict to ``path``."""
+    """Save model architecture config and CPU state dict to ``path``."""
     ckpt_path = Path(path)
     ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+    cpu_state_dict = {k: v.detach().cpu() for k, v in model.state_dict().items()}
     if isinstance(model, EntityTransformerNet):
         payload = {
             "arch": "transformer",
@@ -493,8 +548,11 @@ def save_checkpoint(path: str | Path, model: PolicyNet) -> None:
                 "bench_dim": model.bench_dim,
                 "opp_bench_slots": model.opp_bench_slots,
                 "opp_bench_dim": model.opp_bench_dim,
+                "use_privileged_critic": model.use_privileged_critic,
+                "priv_slots": model.priv_slots,
+                "priv_dim": model.priv_dim,
             },
-            "state_dict": model.state_dict(),
+            "state_dict": cpu_state_dict,
         }
     elif isinstance(model, SlotActorCriticNet):
         payload = {
@@ -511,7 +569,7 @@ def save_checkpoint(path: str | Path, model: PolicyNet) -> None:
                 "opp_bench_dim": model.opp_bench_dim,
                 "cross_context": True,
             },
-            "state_dict": model.state_dict(),
+            "state_dict": cpu_state_dict,
         }
     else:
         payload = {
@@ -521,7 +579,7 @@ def save_checkpoint(path: str | Path, model: PolicyNet) -> None:
                 "action_dim": model.action_dim,
                 "hidden_sizes": list(model.hidden_sizes),
             },
-            "state_dict": model.state_dict(),
+            "state_dict": cpu_state_dict,
         }
     torch.save(payload, ckpt_path)
 
@@ -547,6 +605,9 @@ def load_checkpoint(
             bench_dim=config["bench_dim"],
             opp_bench_slots=config.get("opp_bench_slots", OPP_BENCH_SLOTS),
             opp_bench_dim=config.get("opp_bench_dim", OPP_BENCH_FEAT_DIM),
+            use_privileged_critic=config.get("use_privileged_critic", False),
+            priv_slots=config.get("priv_slots", PRIV_SLOTS),
+            priv_dim=config.get("priv_dim", PRIV_FEAT_DIM),
         )
     elif arch == "slot":
         if not config.get("cross_context", False):

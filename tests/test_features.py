@@ -23,10 +23,14 @@ from poke_harness.core.features import (
     NUM_OPP_BENCH_SLOTS,
     OPP_BENCH_FEATURE_DIM,
     OPP_THREAT_DIM,
+    PRIV_DIM,
+    PRIV_FEAT_DIM,
+    PRIV_SLOTS,
     STATUS_ORDER,
     encode_battle_state,
     encode_battle_state_for_dim,
     encode_battle_state_v2,
+    encode_privileged_opponent_team,
 )
 from poke_harness.core.state import (
     ActivePokemonState,
@@ -517,3 +521,77 @@ class TestEncodeBattleState(unittest.TestCase):
         self.assertEqual(float(v3[opp_bench_start + 4]), 1.0)  # is_paralyzed
         self.assertAlmostEqual(float(v3[opp_bench_start + 8]), 0.5, places=6)  # 2.0/4.0
         self.assertAlmostEqual(float(v3[opp_bench_start + 9]), 0.125, places=6)  # 0.5/4.0
+
+    def test_encode_privileged_opponent_team_none_and_full_team(self) -> None:
+        zeros = encode_privileged_opponent_team(None, None)
+        self.assertEqual(zeros.shape, (PRIV_DIM,))
+        self.assertEqual(zeros.dtype, np.float32)
+        self.assertTrue(np.array_equal(zeros, np.zeros(PRIV_DIM, dtype=np.float32)))
+
+        logger = logging.getLogger("test_features_priv")
+        my_battle = Battle("battle-gen1-priv-1", "player1", logger, gen=1)
+        opp_battle = Battle("battle-gen1-priv-1", "player2", logger, gen=1)
+
+        my_active = Pokemon(gen=1, species="charizard")
+        my_active._active = True
+        my_active._moves = {"flamethrower": Move("flamethrower", gen=1)}
+        my_battle._team = {"p1: Charizard": my_active}
+
+        # 6 opponent mons: 1 active, 4 alive hidden bench, 1 fainted
+        opp_active = Pokemon(gen=1, species="venusaur")
+        opp_active._active = True
+        opp_active.set_hp("80/100")
+
+        opp_hidden1 = Pokemon(gen=1, species="starmie")
+        opp_hidden1.set_hp("100/100")
+        opp_hidden1._status = Status.PAR
+        opp_hidden1._moves = {"surf": Move("surf", gen=1)}
+
+        opp_hidden2 = Pokemon(gen=1, species="snorlax")
+        opp_hidden2.set_hp("50/100")
+        opp_hidden2._status = Status.SLP
+
+        opp_hidden3 = Pokemon(gen=1, species="chansey")
+        opp_hidden3.set_hp("100/100")
+
+        opp_hidden4 = Pokemon(gen=1, species="alakazam")
+        opp_hidden4.set_hp("90/100")
+
+        opp_fainted = Pokemon(gen=1, species="gengar")
+        opp_fainted.set_hp("0/100")
+        opp_fainted._status = Status.FNT
+
+        # Insert in mixed order to verify deterministic ordering: active -> alive -> fainted
+        opp_battle._team = {
+            "p2: Gengar": opp_fainted,
+            "p2: Starmie": opp_hidden1,
+            "p2: Venusaur": opp_active,
+            "p2: Snorlax": opp_hidden2,
+            "p2: Chansey": opp_hidden3,
+            "p2: Alakazam": opp_hidden4,
+        }
+
+        priv = encode_privileged_opponent_team(my_battle, opp_battle)
+        self.assertEqual(priv.shape, (PRIV_DIM,))
+        self.assertEqual(priv.dtype, np.float32)
+        self.assertTrue(bool(np.all(np.isfinite(priv))))
+        self.assertTrue(bool(np.all((priv >= 0.0) & (priv <= 1.0))))
+
+        # All 6 slots exist
+        for slot in range(PRIV_SLOTS):
+            self.assertEqual(float(priv[slot * PRIV_FEAT_DIM]), 1.0)
+
+        # Slot 0 must be active (venusaur)
+        self.assertEqual(float(priv[5]), 1.0)  # is_active
+        self.assertEqual(float(priv[2]), 0.0)  # not fainted
+        self.assertAlmostEqual(float(priv[1]), 0.8, places=5)
+
+        # Slot 5 must be fainted (gengar)
+        last_off = 5 * PRIV_FEAT_DIM
+        self.assertEqual(float(priv[last_off + 2]), 1.0)  # is_fainted
+        self.assertEqual(float(priv[last_off + 5]), 0.0)  # not active
+
+        # Slot 1 (starmie) has PAR and Surf (2x vs charizard -> 2.0/4.0 = 0.5)
+        s1_off = 1 * PRIV_FEAT_DIM
+        self.assertEqual(float(priv[s1_off + 4]), 1.0)  # is_paralyzed
+        self.assertAlmostEqual(float(priv[s1_off + 8]), 0.5, places=5)

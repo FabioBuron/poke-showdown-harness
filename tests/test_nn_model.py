@@ -26,6 +26,9 @@ from poke_harness.core.features import (
     MOVE_SLOTS,
     OPP_BENCH_FEAT_DIM,
     OPP_BENCH_SLOTS,
+    PRIV_DIM,
+    PRIV_FEAT_DIM,
+    PRIV_SLOTS,
 )
 from poke_harness.core.state import (
     ActivePokemonState,
@@ -586,6 +589,156 @@ class EntityTransformerNetTests(unittest.TestCase):
         decision = player.select_action(state, ["bodyslam", "switch chansey"], mask)
         self.assertFalse(decision.used_fallback)
         self.assertIn(decision.action_id, {"bodyslam", "switch chansey"})
+
+
+class PrivilegedEntityTransformerTests(unittest.TestCase):
+    def _sample_obs(self, batch_size: int = 4) -> torch.Tensor:
+        torch.manual_seed(123)
+        x = torch.rand(batch_size, FEATURE_DIM)
+        moves_end = CONTEXT_DIM + MOVE_SLOTS * MOVE_FEAT_DIM
+        bench_end = moves_end + BENCH_SLOTS * BENCH_FEAT_DIM
+        x[:, CONTEXT_DIM:moves_end].reshape(batch_size, MOVE_SLOTS, MOVE_FEAT_DIM)[:, :, 0] = 1.0
+        x[:, moves_end:bench_end].reshape(batch_size, BENCH_SLOTS, BENCH_FEAT_DIM)[:, :, 0] = 1.0
+        x[:, bench_end:].reshape(batch_size, OPP_BENCH_SLOTS, OPP_BENCH_FEAT_DIM)[:, :, 0] = 1.0
+        return x
+
+    def _sample_priv(self, batch_size: int = 4, seed: int = 7) -> torch.Tensor:
+        g = torch.Generator().manual_seed(seed)
+        priv = torch.rand(batch_size, PRIV_SLOTS, PRIV_FEAT_DIM, generator=g)
+        priv[:, :, 0] = 1.0
+        return priv.reshape(batch_size, PRIV_DIM)
+
+    def test_zero_cheating_actor_and_critic_sensitivity(self) -> None:
+        torch.manual_seed(0)
+        model = EntityTransformerNet(d_model=64, n_heads=4, n_layers=2, use_privileged_critic=True)
+        model.eval()
+        x = self._sample_obs(4)
+        priv_a = self._sample_priv(4, seed=1)
+        priv_b = self._sample_priv(4, seed=99)
+
+        with torch.no_grad():
+            logits_a, val_a = model(x, privileged_x=priv_a)
+            logits_b, val_b = model(x, privileged_x=priv_b)
+            logits_none, val_none = model(x, privileged_x=None)
+
+        # Actor logits MUST be bit-for-bit identical regardless of privileged_x
+        self.assertTrue(torch.equal(logits_a, logits_b))
+        self.assertTrue(torch.equal(logits_a, logits_none))
+        # Critic values MUST differ meaningfully
+        self.assertFalse(torch.allclose(val_a, val_b, atol=1e-5))
+        self.assertFalse(torch.allclose(val_a, val_none, atol=1e-5))
+
+    def test_privileged_x_none_works_across_api_methods(self) -> None:
+        model = EntityTransformerNet(d_model=32, n_heads=4, n_layers=1, use_privileged_critic=True)
+        model.eval()
+        x = self._sample_obs(2)
+        mask = torch.tensor(
+            [[True, True, False, False, True, False, False, False, False]] * 2,
+            dtype=torch.bool,
+        )
+        dist = model.get_distribution(x, mask, privileged_x=None)
+        self.assertEqual(dist.logits.shape, (2, ACTION_SPACE_SIZE))
+        act, lp, val = model.act(x, mask, deterministic=True, privileged_x=None)
+        self.assertEqual(act.shape, (2,))
+        self.assertEqual(lp.shape, (2,))
+        self.assertEqual(val.shape, (2,))
+        lp2, ent, val2 = model.evaluate_actions(x, mask, act, privileged_x=None)
+        self.assertTrue(torch.allclose(val, val2))
+        self.assertTrue(torch.isfinite(lp2).all() and torch.isfinite(ent).all())
+
+    def test_permutation_equivariance_and_priv_slot_invariance(self) -> None:
+        torch.manual_seed(5)
+        model = EntityTransformerNet(d_model=64, n_heads=4, n_layers=2, use_privileged_critic=True)
+        model.eval()
+        x = self._sample_obs(2)
+        priv = self._sample_priv(2, seed=17)
+
+        # Permute move slots, own bench slots, opp bench slots, and priv slots
+        move_perm = torch.tensor([2, 0, 3, 1])
+        bench_perm = torch.tensor([3, 1, 4, 0, 2])
+        opp_perm = torch.tensor([4, 2, 0, 3, 1])
+        priv_perm = torch.tensor([5, 2, 0, 4, 1, 3])
+
+        x_perm = x.clone()
+        moves_end = CONTEXT_DIM + MOVE_SLOTS * MOVE_FEAT_DIM
+        bench_end = moves_end + BENCH_SLOTS * BENCH_FEAT_DIM
+        x_perm[:, CONTEXT_DIM:moves_end] = (
+            x[:, CONTEXT_DIM:moves_end]
+            .reshape(2, MOVE_SLOTS, MOVE_FEAT_DIM)[:, move_perm, :]
+            .reshape(2, -1)
+        )
+        x_perm[:, moves_end:bench_end] = (
+            x[:, moves_end:bench_end]
+            .reshape(2, BENCH_SLOTS, BENCH_FEAT_DIM)[:, bench_perm, :]
+            .reshape(2, -1)
+        )
+        x_perm[:, bench_end:] = (
+            x[:, bench_end:]
+            .reshape(2, OPP_BENCH_SLOTS, OPP_BENCH_FEAT_DIM)[:, opp_perm, :]
+            .reshape(2, -1)
+        )
+        priv_perm_t = (
+            priv.reshape(2, PRIV_SLOTS, PRIV_FEAT_DIM)[:, priv_perm, :]
+            .reshape(2, PRIV_DIM)
+        )
+
+        with torch.no_grad():
+            logits, val = model(x, privileged_x=priv)
+            logits_p, val_p = model(x_perm, privileged_x=priv_perm_t)
+
+        self.assertTrue(torch.allclose(logits_p[:, :MOVE_SLOTS], logits[:, move_perm], atol=1e-5))
+        self.assertTrue(
+            torch.allclose(
+                logits_p[:, MOVE_SLOTS:],
+                logits[:, MOVE_SLOTS + bench_perm],
+                atol=1e-5,
+            )
+        )
+        self.assertTrue(torch.allclose(val, val_p, atol=1e-5))
+
+    def test_checkpoint_roundtrip_and_legacy_default(self) -> None:
+        model = EntityTransformerNet(d_model=64, n_heads=4, n_layers=2, use_privileged_critic=True)
+        x = self._sample_obs(2)
+        priv = self._sample_priv(2, seed=3)
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "priv.pt"
+            save_checkpoint(ckpt, model)
+            loaded = load_checkpoint(ckpt, device="cpu")
+            self.assertIsInstance(loaded, EntityTransformerNet)
+            assert isinstance(loaded, EntityTransformerNet)
+            self.assertTrue(loaded.use_privileged_critic)
+            model.eval()
+            with torch.no_grad():
+                l1, v1 = model(x, privileged_x=priv)
+                l2, v2 = loaded(x, privileged_x=priv)
+            self.assertTrue(torch.allclose(l1, l2, atol=1e-6))
+            self.assertTrue(torch.allclose(v1, v2, atol=1e-6))
+
+            # Simulate legacy transformer checkpoint without use_privileged_critic key
+            legacy_model = EntityTransformerNet(d_model=64, n_heads=4, n_layers=2, use_privileged_critic=False)
+            legacy_ckpt = Path(tmp) / "legacy.pt"
+            payload = {
+                "arch": "transformer",
+                "config": {
+                    "feature_dim": legacy_model.input_dim,
+                    "d_model": 64,
+                    "n_heads": 4,
+                    "n_layers": 2,
+                    "ffn_dim": 128,
+                    "context_dim": CONTEXT_DIM,
+                    "move_slots": MOVE_SLOTS,
+                    "move_dim": MOVE_FEAT_DIM,
+                    "bench_slots": BENCH_SLOTS,
+                    "bench_dim": BENCH_FEAT_DIM,
+                    "opp_bench_slots": OPP_BENCH_SLOTS,
+                    "opp_bench_dim": OPP_BENCH_FEAT_DIM,
+                },
+                "state_dict": legacy_model.state_dict(),
+            }
+            torch.save(payload, legacy_ckpt)
+            loaded_legacy = load_checkpoint(legacy_ckpt, device="cpu")
+            assert isinstance(loaded_legacy, EntityTransformerNet)
+            self.assertFalse(loaded_legacy.use_privileged_critic)
 
 
 if __name__ == "__main__":

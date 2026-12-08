@@ -242,3 +242,49 @@ class TestTrainPPOSelfPlayCLI(unittest.TestCase):
         self.assertTrue(an.username.startswith("An"))
         self.assertTrue(sp.username.startswith("Sp"))
         self.assertEqual(len({tr.username, an.username, sp.username}), 3)
+
+    def test_pfsp_prioritizes_hard_opponents_and_cli_flags(self) -> None:
+        pool = SnapshotPool(max_size=5, latest_prob=0.0, mode="pfsp", pfsp_power=2.0)
+        m = ActorCriticNet(input_dim=FEATURE_DIM, hidden_sizes=(8,))
+        pool.add(m.state_dict(), tag="hard")
+        pool.add(m.state_dict(), tag="easy")
+        pool.record_chunk("hard", wins=2, games=10)
+        pool.record_chunk("easy", wins=8, games=10)
+        self.assertLess(pool.get_win_rate("hard"), pool.get_win_rate("easy"))
+
+        rng = random.Random(42)
+        counts = {"hard": 0, "easy": 0}
+        for _ in range(500):
+            tag, _ = pool.sample(rng)
+            counts[tag] += 1
+        self.assertGreater(counts["hard"], counts["easy"] * 2)
+
+        args = self.train_ppo.parse_args(
+            [
+                "--pool-mode",
+                "pfsp",
+                "--pfsp-power",
+                "2.5",
+                "--pbrs-start",
+                "1.0",
+                "--pbrs-end",
+                "0.0",
+                "--privileged-critic",
+                "--device",
+                "cpu",
+            ]
+        )
+        self.assertEqual(args.pool_mode, "pfsp")
+        self.assertAlmostEqual(args.pfsp_power, 2.5)
+        self.assertAlmostEqual(args.pbrs_start, 1.0)
+        self.assertAlmostEqual(args.pbrs_end, 0.0)
+        self.assertTrue(args.privileged_critic)
+        self.assertEqual(args.device, "cpu")
+
+        for bad in (
+            ["--pbrs-start", "-0.1"],
+            ["--pbrs-end", "-0.1"],
+            ["--pfsp-power", "-0.5"],
+        ):
+            with self.assertRaises(SystemExit):
+                self.train_ppo.parse_args(bad)

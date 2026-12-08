@@ -29,19 +29,33 @@ def clone_state_dict_cpu(
 class SnapshotPool:
     """Bounded historical policy pool that preserves an initial anchor snapshot."""
 
-    def __init__(self, max_size: int = 12, latest_prob: float = 0.5) -> None:
+    def __init__(
+        self,
+        max_size: int = 12,
+        latest_prob: float = 0.5,
+        mode: str = "uniform",
+        pfsp_power: float = 2.0,
+    ) -> None:
         if max_size < 1:
             raise ValueError(f"max_size must be >= 1, got {max_size}")
         if not (0.0 <= latest_prob <= 1.0):
             raise ValueError(
                 f"latest_prob must be in [0.0, 1.0], got {latest_prob}"
             )
+        if mode not in ("uniform", "pfsp"):
+            raise ValueError(f"mode must be 'uniform' or 'pfsp', got {mode!r}")
+        if pfsp_power < 0.0:
+            raise ValueError(f"pfsp_power must be >= 0.0, got {pfsp_power}")
         self.max_size = max_size
         self.latest_prob = latest_prob
+        self.mode = mode
+        self.pfsp_power = pfsp_power
         self._anchor: tuple[str, dict[str, torch.Tensor]] | None = None
         self._recent: deque[tuple[str, dict[str, torch.Tensor]]] = deque(
             maxlen=max(0, max_size - 1)
         )
+        # Laplace-smoothed [wins, games] initialized to 2.0 / 4.0 (0.5 win rate).
+        self._stats: dict[str, list[float]] = {}
 
     def add(self, state_dict: dict[str, torch.Tensor], tag: str) -> None:
         """Store an isolated CPU copy of ``state_dict`` under ``tag``."""
@@ -50,6 +64,22 @@ class SnapshotPool:
             self._anchor = (tag, cloned)
         elif self.max_size > 1:
             self._recent.append((tag, cloned))
+        self._stats.setdefault(tag, [2.0, 4.0])
+
+    def record_chunk(self, tag: str, wins: int, games: int) -> None:
+        """Update Laplace-smoothed win-rate statistics for pooled snapshot ``tag``."""
+        if games <= 0:
+            return
+        entry = self._stats.setdefault(tag, [2.0, 4.0])
+        entry[0] += float(wins)
+        entry[1] += float(games)
+
+    def get_win_rate(self, tag: str) -> float:
+        """Return smoothed win rate against snapshot ``tag`` (default 0.5)."""
+        entry = self._stats.get(tag)
+        if entry is None or entry[1] <= 0.0:
+            return 0.5
+        return float(entry[0] / entry[1])
 
     def __len__(self) -> int:
         if self._anchor is None:
@@ -73,6 +103,12 @@ class SnapshotPool:
             return tag, clone_state_dict_cpu(sd)
         if rng.random() < self.latest_prob:
             tag, sd = entries[-1]
+        elif self.mode == "pfsp":
+            weights = [
+                (1.0 - self.get_win_rate(tag)) ** self.pfsp_power + 0.05
+                for tag, _ in entries
+            ]
+            tag, sd = rng.choices(entries, weights=weights, k=1)[0]
         else:
             tag, sd = rng.choice(entries)
         return tag, clone_state_dict_cpu(sd)

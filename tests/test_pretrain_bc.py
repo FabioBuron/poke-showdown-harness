@@ -121,12 +121,77 @@ class PretrainBCTests(unittest.TestCase):
 
     def test_parse_args_accepts_transformer_flags(self) -> None:
         args = self.pretrain_bc.parse_args(
-            ["--arch", "transformer", "--hidden-dim", "128", "--n-heads", "4", "--n-layers", "2"]
+            [
+                "--arch",
+                "transformer",
+                "--hidden-dim",
+                "128",
+                "--n-heads",
+                "4",
+                "--n-layers",
+                "2",
+                "--teacher",
+                "nn:models/nn_medium_sp2.pt",
+                "--distill-temp",
+                "1.15",
+                "--privileged-critic",
+                "--heuristic-mix",
+                "0.25",
+                "--device",
+                "cpu",
+            ]
         )
         self.assertEqual(args.arch, "transformer")
         self.assertEqual(args.hidden_dim, 128)
         self.assertEqual(args.n_heads, 4)
         self.assertEqual(args.n_layers, 2)
+        self.assertEqual(args.teacher, "nn:models/nn_medium_sp2.pt")
+        self.assertAlmostEqual(args.distill_temp, 1.15)
+        self.assertTrue(args.privileged_critic)
+        self.assertAlmostEqual(args.heuristic_mix, 0.25)
+        self.assertEqual(args.device, "cpu")
+
+        for bad in (
+            ["--teacher", "bad"],
+            ["--teacher", "nn:"],
+            ["--distill-temp", "0.0"],
+            ["--heuristic-mix", "-0.1"],
+            ["--heuristic-mix", "1.1"],
+        ):
+            with self.assertRaises(SystemExit):
+                self.pretrain_bc.parse_args(bad)
+
+    def test_compute_masked_kl_distill_loss_illegal_zero_grad_and_zero_kl_on_match(self) -> None:
+        logits = torch.tensor(
+            [
+                [1.5, 0.5, -0.5, 1e5, -1e5, 0.2, 0.0, 0.0, 0.0],
+                [0.4, -1e8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ],
+            dtype=torch.float32,
+            requires_grad=True,
+        )
+        masks = torch.tensor(
+            [
+                [True, True, True, False, False, True, False, False, False],
+                [True, False, False, False, False, False, False, False, False],
+            ],
+            dtype=torch.bool,
+        )
+        with torch.no_grad():
+            matched_probs = F.softmax(logits.masked_fill(~masks, -1e9), dim=-1)
+            matched_probs = torch.where(masks, matched_probs, torch.zeros_like(matched_probs))
+
+        ce, kl, ent = self.pretrain_bc.compute_masked_kl_distill_loss(
+            logits, masks, matched_probs
+        )
+        self.assertTrue(torch.isfinite(ce) and torch.isfinite(kl) and torch.isfinite(ent))
+        self.assertGreaterEqual(float(kl.item()), 0.0)
+        self.assertAlmostEqual(float(kl.item()), 0.0, places=5)
+
+        ce.backward()
+        assert logits.grad is not None
+        self.assertTrue(torch.isfinite(logits.grad).all())
+        self.assertTrue(torch.equal(logits.grad[~masks], torch.zeros_like(logits.grad[~masks])))
 
 
 if __name__ == "__main__":

@@ -29,7 +29,10 @@ from poke_harness.agents.nn_model import (
     save_checkpoint,
 )
 from poke_harness.core.actions import action_index_to_order, get_action_mask
-from poke_harness.core.features import encode_battle_state_for_dim
+from poke_harness.core.features import (
+    encode_battle_state_for_dim,
+    encode_privileged_opponent_team,
+)
 from poke_harness.core.state import (
     ActivePokemonState,
     BattleState,
@@ -42,12 +45,14 @@ from poke_harness.training.ppo import (
     PPOTrainer,
     RolloutBuffer,
     compute_turn_reward,
+    resolve_device,
 )
 from poke_harness.training.selfplay import SelfPlayPoolPlayer, SnapshotPool
 
 DEFAULT_BATTLE_FORMAT = "gen1randombattle"
 
 PendingTransition = tuple[
+    np.ndarray,
     np.ndarray,
     np.ndarray,
     int,
@@ -59,12 +64,24 @@ PendingTransition = tuple[
 CompletedTransition = tuple[
     np.ndarray,
     np.ndarray,
+    np.ndarray,
     int,
     float,
     float,
     float,
     bool,
 ]
+
+
+def compute_linear_scale(
+    start: float,
+    end: float,
+    completed_episodes: int,
+    total_episodes: int,
+) -> float:
+    """Linearly interpolate a scalar schedule from ``start`` to ``end``."""
+    progress = min(1.0, max(0.0, completed_episodes / max(1, total_episodes)))
+    return float(start + progress * (end - start))
 
 
 def compute_linear_lr(
@@ -201,6 +218,8 @@ class PPOTrainingPlayer(Player):
         initial_lr: float | None = None,
         min_lr: float | None = None,
         selfplay_mode: bool = False,
+        pbrs_start: float = 1.0,
+        pbrs_end: float = 1.0,
         **kwargs: Any,
     ) -> None:
         self.trainer = trainer
@@ -216,6 +235,9 @@ class PPOTrainingPlayer(Player):
         self.min_lr = float(self.initial_lr if min_lr is None else min_lr)
         self.current_lr = self.initial_lr
         self.selfplay_mode = selfplay_mode
+        self.pbrs_start = float(pbrs_start)
+        self.pbrs_end = float(pbrs_end)
+        self.current_pbrs_scale = self.pbrs_start
         self._start_time = time.monotonic()
         self._pending: dict[str, PendingTransition] = {}
         self._trajectories: dict[str, list[CompletedTransition]] = {}
@@ -226,6 +248,7 @@ class PPOTrainingPlayer(Player):
         self._anchor_wins: deque[int] = deque(maxlen=100)
         self._pool_wins: deque[int] = deque(maxlen=100)
         self._current_opponent_kind: str | None = None
+        self._current_opponent: Player | None = None
         self.last_metrics: dict[str, float] = {
             "policy_loss": 0.0,
             "value_loss": 0.0,
@@ -236,6 +259,11 @@ class PPOTrainingPlayer(Player):
 
     def set_opponent_kind(self, kind: str | None) -> None:
         """Record the active opponent category ('anchor' or 'pool') for win-rate tracking."""
+        self._current_opponent_kind = kind
+
+    def set_opponent(self, opponent: Player | None, kind: str | None = None) -> None:
+        """Record the active opponent player (for privileged Critic) and category."""
+        self._current_opponent = opponent
         self._current_opponent_kind = kind
 
     def _apply_linear_lr(self) -> float:
@@ -276,22 +304,44 @@ class PPOTrainingPlayer(Player):
     def choose_move(self, battle: AbstractBattle) -> BattleOrder:
         curr_state = extract_battle_state(battle)
         obs = encode_battle_state_for_dim(curr_state, self.trainer.model.feature_dim)
+        opp_battle = (
+            self._current_opponent.battles.get(battle.battle_tag)
+            if self._current_opponent is not None
+            else None
+        )
+        priv_obs = encode_privileged_opponent_team(battle, opp_battle)
         mask = np.asarray(get_action_mask(battle), dtype=bool)
         shaping_weight = self.trainer.config.shaping_weight
+        self.current_pbrs_scale = compute_linear_scale(
+            self.pbrs_start,
+            self.pbrs_end,
+            self.episodes_finished,
+            self.total_episodes,
+        )
 
         pending = self._pending.pop(battle.battle_tag, None)
         if pending is not None:
-            prev_obs, prev_mask, prev_action, prev_log_prob, prev_value, prev_state = pending
+            (
+                prev_obs,
+                prev_priv_obs,
+                prev_mask,
+                prev_action,
+                prev_log_prob,
+                prev_value,
+                prev_state,
+            ) = pending
             reward = compute_turn_reward(
                 prev_state,
                 curr_state,
                 battle_finished=False,
                 won=None,
                 shaping_weight=shaping_weight,
+                shaping_scale=self.current_pbrs_scale,
             )
             self._trajectories.setdefault(battle.battle_tag, []).append(
                 (
                     prev_obs,
+                    prev_priv_obs,
                     prev_mask,
                     prev_action,
                     prev_log_prob,
@@ -309,11 +359,17 @@ class PPOTrainingPlayer(Player):
             obs_t = torch.as_tensor(
                 obs, dtype=torch.float32, device=self.trainer.device
             ).unsqueeze(0)
+            priv_obs_t = torch.as_tensor(
+                priv_obs, dtype=torch.float32, device=self.trainer.device
+            ).unsqueeze(0)
             mask_t = torch.as_tensor(
                 mask, dtype=torch.bool, device=self.trainer.device
             ).unsqueeze(0)
             action_t, log_prob_t, value_t = self.trainer.model.act(
-                obs_t, mask_t, deterministic=False
+                obs_t,
+                mask_t,
+                deterministic=False,
+                privileged_x=priv_obs_t,
             )
 
         action_idx = int(action_t.item())
@@ -322,6 +378,7 @@ class PPOTrainingPlayer(Player):
 
         self._pending[battle.battle_tag] = (
             obs,
+            priv_obs,
             mask,
             action_idx,
             log_prob,
@@ -333,6 +390,12 @@ class PPOTrainingPlayer(Player):
     def _battle_finished_callback(self, battle: AbstractBattle) -> None:
         super()._battle_finished_callback(battle)
         self.episodes_finished += 1
+        self.current_pbrs_scale = compute_linear_scale(
+            self.pbrs_start,
+            self.pbrs_end,
+            self.episodes_finished,
+            self.total_episodes,
+        )
         won = battle.won is True
         win_flag = 1 if won else 0
         self._recent_wins.append(win_flag)
@@ -346,7 +409,15 @@ class PPOTrainingPlayer(Player):
         pending = self._pending.pop(battle.battle_tag, None)
         traj = self._trajectories.pop(battle.battle_tag, [])
         if pending is not None:
-            prev_obs, prev_mask, prev_action, prev_log_prob, prev_value, prev_state = pending
+            (
+                prev_obs,
+                prev_priv_obs,
+                prev_mask,
+                prev_action,
+                prev_log_prob,
+                prev_value,
+                prev_state,
+            ) = pending
             final_state = _extract_final_battle_state(battle)
             reward = compute_turn_reward(
                 prev_state,
@@ -354,10 +425,12 @@ class PPOTrainingPlayer(Player):
                 battle_finished=True,
                 won=battle.won,
                 shaping_weight=self.trainer.config.shaping_weight,
+                shaping_scale=self.current_pbrs_scale,
             )
             traj.append(
                 (
                     prev_obs,
+                    prev_priv_obs,
                     prev_mask,
                     prev_action,
                     prev_log_prob,
@@ -366,11 +439,21 @@ class PPOTrainingPlayer(Player):
                     True,
                 )
             )
-        elif traj and not traj[-1][6]:
-            last_obs, last_mask, last_action, last_log_prob, last_reward, last_value, _ = traj[-1]
+        elif traj and not traj[-1][7]:
+            (
+                last_obs,
+                last_priv_obs,
+                last_mask,
+                last_action,
+                last_log_prob,
+                last_reward,
+                last_value,
+                _,
+            ) = traj[-1]
             terminal_bonus = 1.0 if battle.won is True else (-1.0 if battle.won is False else 0.0)
             traj[-1] = (
                 last_obs,
+                last_priv_obs,
                 last_mask,
                 last_action,
                 last_log_prob,
@@ -379,8 +462,17 @@ class PPOTrainingPlayer(Player):
                 True,
             )
 
-        for step in traj:
-            self.buffer.add(*step)
+        for obs_s, priv_s, mask_s, action_s, lp_s, rew_s, val_s, done_s in traj:
+            self.buffer.add(
+                obs_s,
+                mask_s,
+                action_s,
+                lp_s,
+                rew_s,
+                val_s,
+                done_s,
+                priv_obs=priv_s,
+            )
 
         if len(self.buffer) >= self.rollout_steps:
             self._run_update(last_value=0.0)
@@ -423,6 +515,11 @@ class PPOTrainingPlayer(Player):
                 )
             else:
                 selfplay_metrics = ""
+            pbrs_metric = (
+                f"pbrs={self.current_pbrs_scale:.2f} | "
+                if (self.selfplay_mode or self.pbrs_start != self.pbrs_end)
+                else ""
+            )
             print(
                 f"Episode {self.episodes_finished}/{self.total_episodes} | "
                 f"{selfplay_metrics}"
@@ -431,6 +528,7 @@ class PPOTrainingPlayer(Player):
                 f"policy_loss={self.last_metrics['policy_loss']:.4f} | "
                 f"value_loss={self.last_metrics['value_loss']:.4f} | "
                 f"entropy={self.last_metrics['entropy']:.4f} | "
+                f"{pbrs_metric}"
                 f"lr={self.current_lr:.2e} | "
                 f"updates={self.updates_completed} | "
                 f"elapsed={elapsed:.1f}s",
@@ -468,6 +566,7 @@ def build_or_load_model(
     arch: str = "mlp",
     n_heads: int = 4,
     n_layers: int = 2,
+    use_privileged_critic: bool = False,
 ) -> PolicyNet:
     """Create a fresh Actor-Critic model or resume from an existing checkpoint."""
     if init_from is not None:
@@ -476,7 +575,8 @@ def build_or_load_model(
         if isinstance(model, EntityTransformerNet):
             arch_info = (
                 f"arch=transformer, d_model={model.d_model}, "
-                f"n_heads={model.n_heads}, n_layers={model.n_layers}"
+                f"n_heads={model.n_heads}, n_layers={model.n_layers}, "
+                f"priv_critic={model.use_privileged_critic}"
             )
         elif isinstance(model, SlotActorCriticNet):
             arch_info = f"arch=slot, hidden_dim={model.hidden_dim}"
@@ -494,11 +594,12 @@ def build_or_load_model(
             d_model=hidden_sizes[0],
             n_heads=n_heads,
             n_layers=n_layers,
-        )
+            use_privileged_critic=use_privileged_critic,
+        ).to(device)
     if arch == "slot":
-        return SlotActorCriticNet(hidden_dim=hidden_sizes[0])
+        return SlotActorCriticNet(hidden_dim=hidden_sizes[0]).to(device)
     if arch == "mlp":
-        return ActorCriticNet(hidden_sizes=hidden_sizes)
+        return ActorCriticNet(hidden_sizes=hidden_sizes).to(device)
     raise ValueError(
         f"Unsupported architecture '{arch}'. Expected 'mlp', 'slot', or 'transformer'."
     )
@@ -529,14 +630,17 @@ def build_opponent(
 
 async def run_training(args: argparse.Namespace) -> None:
     """Run online PPO training against the selected Showdown opponent."""
+    device = resolve_device(args.device)
+    print(f"Using device: {device}", flush=True)
     hidden_sizes = _parse_hidden_sizes(args.hidden_sizes)
     model = build_or_load_model(
         hidden_sizes,
         init_from=args.init_from,
-        device="cpu",
+        device=device,
         arch=args.arch,
         n_heads=args.n_heads,
         n_layers=args.n_layers,
+        use_privileged_critic=args.privileged_critic,
     )
     config = PPOConfig(
         lr=args.lr,
@@ -545,7 +649,7 @@ async def run_training(args: argparse.Namespace) -> None:
         entropy_coef=args.entropy_coef,
         shaping_weight=args.shaping_weight,
     )
-    trainer = PPOTrainer(model=model, config=config, device="cpu")
+    trainer = PPOTrainer(model=model, config=config, device=device)
     buffer = RolloutBuffer()
 
     server_config = ServerConfiguration(
@@ -574,13 +678,18 @@ async def run_training(args: argparse.Namespace) -> None:
         pool_opponent = SelfPlayPoolPlayer(
             model=model,
             deterministic=args.selfplay_deterministic,
-            device="cpu",
+            device=device,
             battle_format=DEFAULT_BATTLE_FORMAT,
             server_configuration=server_config,
             account_configuration=pool_account,
             max_concurrent_battles=args.max_concurrent,
         )
-        pool = SnapshotPool(max_size=args.pool_size, latest_prob=args.latest_prob)
+        pool = SnapshotPool(
+            max_size=args.pool_size,
+            latest_prob=args.latest_prob,
+            mode=args.pool_mode,
+            pfsp_power=args.pfsp_power,
+        )
         pool.add(model.state_dict(), tag="ep0_init")
         opponent = None
     else:
@@ -607,6 +716,8 @@ async def run_training(args: argparse.Namespace) -> None:
         initial_lr=args.lr,
         min_lr=args.min_lr,
         selfplay_mode=(args.opponent == "selfplay"),
+        pbrs_start=args.pbrs_start,
+        pbrs_end=args.pbrs_end,
         battle_format=DEFAULT_BATTLE_FORMAT,
         server_configuration=server_config,
         account_configuration=trainer_account,
@@ -622,15 +733,23 @@ async def run_training(args: argparse.Namespace) -> None:
             next_snapshot_ep = args.snapshot_every
             while player.episodes_finished < args.episodes:
                 chunk_n = min(args.selfplay_chunk, args.episodes - player.episodes_finished)
+                snap_tag: str | None = None
                 if rng.random() < args.anchor_prob:
-                    player.set_opponent_kind("anchor")
+                    chunk_kind = "anchor"
                     chunk_opponent: Player = heuristic_opponent
                 else:
-                    _, snap_sd = pool.sample(rng)
+                    snap_tag, snap_sd = pool.sample(rng)
                     pool_opponent.load_snapshot(snap_sd)
-                    player.set_opponent_kind("pool")
+                    chunk_kind = "pool"
                     chunk_opponent = pool_opponent
+                player.set_opponent(chunk_opponent, chunk_kind)
+                wins_before = player.total_wins
+                eps_before = player.episodes_finished
                 await player.battle_against(chunk_opponent, n_battles=chunk_n)
+                if snap_tag is not None:
+                    chunk_wins = player.total_wins - wins_before
+                    chunk_games = player.episodes_finished - eps_before
+                    pool.record_chunk(snap_tag, chunk_wins, chunk_games)
                 while (
                     player.episodes_finished >= next_snapshot_ep
                     and next_snapshot_ep < args.episodes
@@ -645,6 +764,7 @@ async def run_training(args: argparse.Namespace) -> None:
                     next_snapshot_ep += args.snapshot_every
         else:
             assert opponent is not None
+            player.set_opponent(opponent, None)
             await player.battle_against(opponent, n_battles=args.episodes)
     except (KeyboardInterrupt, asyncio.CancelledError):
         player.flush()
@@ -827,6 +947,44 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=False,
         help="Use deterministic argmax actions for the self-play pool opponent.",
     )
+    parser.add_argument(
+        "--device",
+        type=str,
+        choices=("auto", "cpu", "cuda"),
+        default="auto",
+        help="Training device ('auto', 'cpu', or 'cuda', default: 'auto').",
+    )
+    parser.add_argument(
+        "--pbrs-start",
+        type=float,
+        default=1.0,
+        help="Initial PBRS shaping scale at episode 0 (default: 1.0).",
+    )
+    parser.add_argument(
+        "--pbrs-end",
+        type=float,
+        default=1.0,
+        help="Final PBRS shaping scale at total episodes (default: 1.0).",
+    )
+    parser.add_argument(
+        "--privileged-critic",
+        action="store_true",
+        default=False,
+        help="Enable asymmetric privileged Critic on fresh EntityTransformerNet.",
+    )
+    parser.add_argument(
+        "--pool-mode",
+        type=str,
+        choices=("uniform", "pfsp"),
+        default="pfsp",
+        help="Self-play snapshot sampling mode ('uniform' or 'pfsp', default: 'pfsp').",
+    )
+    parser.add_argument(
+        "--pfsp-power",
+        type=float,
+        default=2.0,
+        help="Exponent for PFSP opponent weighting (default: 2.0).",
+    )
     args = parser.parse_args(argv)
     if args.episodes <= 0:
         parser.error("--episodes must be a positive integer.")
@@ -860,6 +1018,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--n-heads must be >= 1.")
     if args.n_layers < 1:
         parser.error("--n-layers must be >= 1.")
+    if args.pbrs_start < 0.0:
+        parser.error("--pbrs-start must be >= 0.0.")
+    if args.pbrs_end < 0.0:
+        parser.error("--pbrs-end must be >= 0.0.")
+    if args.pfsp_power < 0.0:
+        parser.error("--pfsp-power must be >= 0.0.")
     _parse_hidden_sizes(args.hidden_sizes)
     return args
 
