@@ -178,6 +178,14 @@ class LLMHarnessPlayer(HarnessPlayer):
     ) -> AgentDecision:
         if not legal_action_ids:
             return AgentDecision(action_id=None, retries=0, used_fallback=True)
+        if len(legal_action_ids) == 1 or sum(action_mask) == 1:
+            return AgentDecision(
+                action_id=legal_action_ids[0],
+                retries=0,
+                used_fallback=False,
+                input_tokens=0,
+                output_tokens=0,
+            )
 
         prompt = (
             f"BattleState:\n{serialize_state_for_llm(state)}\n\n"

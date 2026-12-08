@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+import random
 import time
 import uuid
 from collections import deque
@@ -41,6 +42,7 @@ from poke_harness.training.ppo import (
     RolloutBuffer,
     compute_turn_reward,
 )
+from poke_harness.training.selfplay import SelfPlayPoolPlayer, SnapshotPool
 
 DEFAULT_BATTLE_FORMAT = "gen1randombattle"
 
@@ -197,6 +199,7 @@ class PPOTrainingPlayer(Player):
         save_every: int = 50,
         initial_lr: float | None = None,
         min_lr: float | None = None,
+        selfplay_mode: bool = False,
         **kwargs: Any,
     ) -> None:
         self.trainer = trainer
@@ -211,6 +214,7 @@ class PPOTrainingPlayer(Player):
         )
         self.min_lr = float(self.initial_lr if min_lr is None else min_lr)
         self.current_lr = self.initial_lr
+        self.selfplay_mode = selfplay_mode
         self._start_time = time.monotonic()
         self._pending: dict[str, PendingTransition] = {}
         self._trajectories: dict[str, list[CompletedTransition]] = {}
@@ -218,6 +222,9 @@ class PPOTrainingPlayer(Player):
         self.updates_completed = 0
         self.total_wins: int = 0
         self._recent_wins: deque[int] = deque(maxlen=50)
+        self._anchor_wins: deque[int] = deque(maxlen=100)
+        self._pool_wins: deque[int] = deque(maxlen=100)
+        self._current_opponent_kind: str | None = None
         self.last_metrics: dict[str, float] = {
             "policy_loss": 0.0,
             "value_loss": 0.0,
@@ -225,6 +232,10 @@ class PPOTrainingPlayer(Player):
             "total_loss": 0.0,
         }
         super().__init__(**kwargs)
+
+    def set_opponent_kind(self, kind: str | None) -> None:
+        """Record the active opponent category ('anchor' or 'pool') for win-rate tracking."""
+        self._current_opponent_kind = kind
 
     def _apply_linear_lr(self) -> float:
         lr = compute_linear_lr(
@@ -322,7 +333,12 @@ class PPOTrainingPlayer(Player):
         super()._battle_finished_callback(battle)
         self.episodes_finished += 1
         won = battle.won is True
-        self._recent_wins.append(1 if won else 0)
+        win_flag = 1 if won else 0
+        self._recent_wins.append(win_flag)
+        if self._current_opponent_kind == "anchor":
+            self._anchor_wins.append(win_flag)
+        elif self._current_opponent_kind == "pool":
+            self._pool_wins.append(win_flag)
         if won:
             self.total_wins += 1
 
@@ -389,8 +405,26 @@ class PPOTrainingPlayer(Player):
             )
             total_wr = self.total_wins / self.episodes_finished
             elapsed = time.monotonic() - self._start_time
+            if self.selfplay_mode:
+                anchor_wr_str = (
+                    f"{(sum(self._anchor_wins) / len(self._anchor_wins)) * 100:.1f}%"
+                    if self._anchor_wins
+                    else "n/a"
+                )
+                pool_wr_str = (
+                    f"{(sum(self._pool_wins) / len(self._pool_wins)) * 100:.1f}%"
+                    if self._pool_wins
+                    else "n/a"
+                )
+                selfplay_metrics = (
+                    f"anchor_wr={anchor_wr_str} | "
+                    f"pool_wr={pool_wr_str} | "
+                )
+            else:
+                selfplay_metrics = ""
             print(
                 f"Episode {self.episodes_finished}/{self.total_episodes} | "
+                f"{selfplay_metrics}"
                 f"recent_wr={recent_wr * 100:.1f}% | "
                 f"total_wr={total_wr * 100:.1f}% | "
                 f"policy_loss={self.last_metrics['policy_loss']:.4f} | "
@@ -411,6 +445,18 @@ def build_unique_accounts() -> tuple[AccountConfiguration, AccountConfiguration]
     return (
         AccountConfiguration(f"Tr{tag}", None),
         AccountConfiguration(f"Op{tag}", None),
+    )
+
+
+def build_selfplay_accounts() -> tuple[
+    AccountConfiguration, AccountConfiguration, AccountConfiguration
+]:
+    """Generate unique Showdown trainer, anchor, and self-play pool accounts."""
+    tag = uuid.uuid4().hex[:8]
+    return (
+        AccountConfiguration(f"Tr{tag}", None),
+        AccountConfiguration(f"An{tag}", None),
+        AccountConfiguration(f"Sp{tag}", None),
     )
 
 
@@ -488,14 +534,6 @@ async def run_training(args: argparse.Namespace) -> None:
         websocket_url=f"ws://127.0.0.1:{args.port}/showdown/websocket",
         authentication_url=LocalhostServerConfiguration.authentication_url,
     )
-    trainer_account, opponent_account = build_unique_accounts()
-    opponent = build_opponent(
-        args.opponent,
-        battle_format=DEFAULT_BATTLE_FORMAT,
-        server_configuration=server_config,
-        account_configuration=opponent_account,
-        max_concurrent_battles=args.max_concurrent,
-    )
     if args.episodes <= 10:
         log_interval = 1
     elif args.episodes >= 1000:
@@ -506,6 +544,40 @@ async def run_training(args: argparse.Namespace) -> None:
         )
     else:
         log_interval = min(50, args.save_every) if args.save_every > 0 else 50
+
+    if args.opponent == "selfplay":
+        trainer_account, anchor_account, pool_account = build_selfplay_accounts()
+        heuristic_opponent = SimpleHeuristicsPlayer(
+            battle_format=DEFAULT_BATTLE_FORMAT,
+            server_configuration=server_config,
+            account_configuration=anchor_account,
+            max_concurrent_battles=args.max_concurrent,
+        )
+        pool_opponent = SelfPlayPoolPlayer(
+            model=model,
+            deterministic=args.selfplay_deterministic,
+            device="cpu",
+            battle_format=DEFAULT_BATTLE_FORMAT,
+            server_configuration=server_config,
+            account_configuration=pool_account,
+            max_concurrent_battles=args.max_concurrent,
+        )
+        pool = SnapshotPool(max_size=args.pool_size, latest_prob=args.latest_prob)
+        pool.add(model.state_dict(), tag="ep0_init")
+        opponent = None
+    else:
+        trainer_account, opponent_account = build_unique_accounts()
+        opponent = build_opponent(
+            args.opponent,
+            battle_format=DEFAULT_BATTLE_FORMAT,
+            server_configuration=server_config,
+            account_configuration=opponent_account,
+            max_concurrent_battles=args.max_concurrent,
+        )
+        heuristic_opponent = None
+        pool_opponent = None
+        pool = None
+
     player = PPOTrainingPlayer(
         trainer=trainer,
         buffer=buffer,
@@ -516,6 +588,7 @@ async def run_training(args: argparse.Namespace) -> None:
         save_every=args.save_every,
         initial_lr=args.lr,
         min_lr=args.min_lr,
+        selfplay_mode=(args.opponent == "selfplay"),
         battle_format=DEFAULT_BATTLE_FORMAT,
         server_configuration=server_config,
         account_configuration=trainer_account,
@@ -523,7 +596,38 @@ async def run_training(args: argparse.Namespace) -> None:
     )
 
     try:
-        await player.battle_against(opponent, n_battles=args.episodes)
+        if args.opponent == "selfplay":
+            assert heuristic_opponent is not None
+            assert pool_opponent is not None
+            assert pool is not None
+            rng = random.Random()
+            next_snapshot_ep = args.snapshot_every
+            while player.episodes_finished < args.episodes:
+                chunk_n = min(args.selfplay_chunk, args.episodes - player.episodes_finished)
+                if rng.random() < args.anchor_prob:
+                    player.set_opponent_kind("anchor")
+                    chunk_opponent: Player = heuristic_opponent
+                else:
+                    _, snap_sd = pool.sample(rng)
+                    pool_opponent.load_snapshot(snap_sd)
+                    player.set_opponent_kind("pool")
+                    chunk_opponent = pool_opponent
+                await player.battle_against(chunk_opponent, n_battles=chunk_n)
+                while (
+                    player.episodes_finished >= next_snapshot_ep
+                    and next_snapshot_ep < args.episodes
+                ):
+                    new_tag = f"ep{player.episodes_finished}"
+                    pool.add(model.state_dict(), tag=new_tag)
+                    print(
+                        f"[Self-Play] Added snapshot '{new_tag}' to pool "
+                        f"(size={len(pool)}/{args.pool_size}).",
+                        flush=True,
+                    )
+                    next_snapshot_ep += args.snapshot_every
+        else:
+            assert opponent is not None
+            await player.battle_against(opponent, n_battles=args.episodes)
     except (KeyboardInterrupt, asyncio.CancelledError):
         player.flush()
         save_checkpoint(args.save_path, model)
@@ -568,9 +672,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--opponent",
         type=str,
-        choices=("random", "heuristic"),
+        choices=("random", "heuristic", "selfplay"),
         default="heuristic",
-        help="Opponent type ('random' or 'heuristic', default: 'heuristic').",
+        help="Opponent type ('random', 'heuristic', or 'selfplay', default: 'heuristic').",
     )
     parser.add_argument(
         "--arch",
@@ -657,6 +761,42 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=os.environ.get("SHOWDOWN_PORT", "8001"),
         help="Local Pokémon Showdown port (default: SHOWDOWN_PORT or 8001).",
     )
+    parser.add_argument(
+        "--anchor-prob",
+        type=float,
+        default=0.25,
+        help="Probability of selecting the heuristic anchor in self-play (default: 0.25).",
+    )
+    parser.add_argument(
+        "--selfplay-chunk",
+        type=int,
+        default=100,
+        help="Number of battles per self-play opponent chunk (default: 100).",
+    )
+    parser.add_argument(
+        "--snapshot-every",
+        type=int,
+        default=500,
+        help="Add a policy snapshot to the self-play pool every N episodes (default: 500).",
+    )
+    parser.add_argument(
+        "--pool-size",
+        type=int,
+        default=12,
+        help="Maximum number of snapshots retained in the self-play pool (default: 12).",
+    )
+    parser.add_argument(
+        "--latest-prob",
+        type=float,
+        default=0.5,
+        help="Probability of sampling the latest snapshot from the self-play pool (default: 0.5).",
+    )
+    parser.add_argument(
+        "--selfplay-deterministic",
+        action="store_true",
+        default=False,
+        help="Use deterministic argmax actions for the self-play pool opponent.",
+    )
     args = parser.parse_args(argv)
     if args.episodes <= 0:
         parser.error("--episodes must be a positive integer.")
@@ -676,6 +816,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--lr must be > 0.")
     if args.min_lr < 0 or args.min_lr > args.lr:
         parser.error("--min-lr must be >= 0 and <= --lr.")
+    if not (0.0 <= args.anchor_prob <= 1.0):
+        parser.error("--anchor-prob must be between 0.0 and 1.0.")
+    if args.selfplay_chunk < 1:
+        parser.error("--selfplay-chunk must be >= 1.")
+    if args.snapshot_every < 1:
+        parser.error("--snapshot-every must be >= 1.")
+    if args.pool_size < 1:
+        parser.error("--pool-size must be >= 1.")
+    if not (0.0 <= args.latest_prob <= 1.0):
+        parser.error("--latest-prob must be between 0.0 and 1.0.")
     _parse_hidden_sizes(args.hidden_sizes)
     return args
 

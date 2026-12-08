@@ -381,3 +381,55 @@ class TestLLMHarnessPlayer(unittest.TestCase):
         self.assertIn("expected_damage", prompt_text)
         for excluded in LLM_EXCLUDED_MOVE_FIELDS:
             self.assertNotIn(excluded, prompt_text)
+
+    def test_single_legal_action_short_circuits_without_calling_llm(self) -> None:
+        calls = 0
+
+        def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal calls
+            calls += 1
+            return _tool_response(info, "move:thunderbolt", "Should not be called.")
+
+        pikachu = _make_pokemon(
+            "pikachu",
+            move_ids=["thunderbolt"],
+            hp="80/100",
+            active=True,
+        )
+        opp_active = _make_pokemon("gyarados", hp="50/100", active=True)
+        battle = SimpleNamespace(
+            battle_tag="battle-gen1randombattle-llm-single",
+            turn=7,
+            active_pokemon=pikachu,
+            opponent_active_pokemon=opp_active,
+            available_moves=[Move("thunderbolt", gen=1)],
+            available_switches=[],
+            team={"p1: Pikachu": pikachu},
+            opponent_team={"p2: Gyarados": opp_active},
+            force_switch=False,
+            won=None,
+            opponent_username="opponent-bot",
+            max_team_size=6,
+        )
+
+        player = LLMHarnessPlayer(
+            agent_name="llm-test",
+            metrics_store=self.store,
+            model_name=FunctionModel(fn),
+            retries=1,
+            start_listening=False,
+        )
+        self.addCleanup(player.close)
+
+        order = player.choose_move(battle)
+        self.assertIsInstance(order, BattleOrder)
+        self.assertEqual(calls, 0)
+
+        rows = self._fetch_turns()
+        self.assertEqual(len(rows), 1)
+        chosen_action, retries, used_fallback, input_tokens, output_tokens = rows[0]
+        self.assertEqual(chosen_action, "move:thunderbolt")
+        self.assertEqual(retries, 0)
+        self.assertFalse(used_fallback)
+        self.assertEqual(input_tokens, 0)
+        self.assertEqual(output_tokens, 0)
