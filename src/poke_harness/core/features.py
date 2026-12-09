@@ -1,42 +1,35 @@
 """Fixed-size float32 feature encoder for ``BattleState``.
 
-Feature vector layout v3 (``FEATURE_DIM = 233``):
-- ``[0:8]``     Global features (``GLOBAL_FEATURE_DIM = 8``):
-  - ``0``: ``force_switch`` (1.0 or 0.0)
-  - ``1``: ``my_remaining / 6.0``
-  - ``2``: ``opponent_remaining_pokemon / 6.0``
-  - ``3``: ``min(turn / 100.0, 1.0)``
-  - ``4``: ``opponent_has_sleep`` (1.0 or 0.0)
-  - ``5``: ``outspeeds`` (0.0, 0.5, or 1.0)
-  - ``6``: ``opponent_has_freeze`` (1.0 or 0.0)
-  - ``7``: ``opp_unrevealed_count / 6.0``
-- ``[8:38]``    My active Pokémon (``18 + 2 + 6 + 4 = 30``):
-  - ``0..17``: base active features
-  - ``18:20``: ``offensive_multiplier / 4.0``, ``defensive_multiplier / 4.0``
-  - ``20:26``: volatiles/screens (``has_substitute``, ``is_confused``, ``has_leech_seed``, ``is_trapped``, ``has_reflect``, ``has_light_screen``)
-  - ``26:30``: opponent threat (``opp_max_expected_damage``, ``opp_can_ko_me``, ``opp_has_revealed_recovery``, ``opp_has_revealed_status``)
-- ``[38:62]``   Opponent active Pokémon (``18 + 6 = 24``):
+Feature vector layout v4 (``FEATURE_DIM = 324``):
+- ``[0:14]``    Global features (``GLOBAL_FEATURE_DIM = 14``):
+  - ``0..7``: v3 global features (``force_switch``, ``my_remaining / 6.0``,
+    ``opponent_remaining_pokemon / 6.0``, ``min(turn / 100.0, 1.0)``,
+    ``opponent_has_sleep``, ``outspeeds``, ``opponent_has_freeze``,
+    ``opp_unrevealed_count / 6.0``)
+  - ``8..13``: Gen 1 temporal counters (``my_sleep_turns_norm``, ``opp_sleep_turns_norm``,
+    ``my_toxic_counter_norm``, ``opp_toxic_counter_norm``, ``opp_must_recharge``,
+    ``my_consecutive_switches_norm``)
+- ``[14:44]``   My active Pokémon (``18 + 2 + 6 + 4 = 30``)
+- ``[44:75]``   Opponent active Pokémon (``18 + 6 + 7 = 31``):
   - ``0..17``: base active features
   - ``18:24``: volatiles/screens
-- ``[62:138]``  My moves (``NUM_MOVE_SLOTS * MOVE_FEATURE_DIM = 4 * 19 = 76``):
-  - ``0..17``: v2 move features
-  - ``18``: ``pp_fraction`` in ``[0.0, 1.0]``
-- ``[138:183]`` My bench (``NUM_BENCH_SLOTS * BENCH_FEATURE_DIM = 5 * 9 = 45``):
-  - ``0..7``: v2 bench features
-  - ``8``: ``is_burned_or_poisoned`` (1.0 or 0.0)
-- ``[183:233]`` Opponent bench (``NUM_OPP_BENCH_SLOTS * OPP_BENCH_FEATURE_DIM = 5 * 10 = 50``):
-  - ``0``: ``exists`` (1.0 or 0.0)
-  - ``1``: ``hp_fraction``
-  - ``2``: ``is_fainted`` (1.0 or 0.0)
-  - ``3``: ``is_incapacitated`` (1.0 or 0.0)
-  - ``4``: ``is_paralyzed`` (1.0 or 0.0)
-  - ``5``: ``level / 100.0``
-  - ``6``: ``base_speed / 255.0``
-  - ``7``: ``base_hp / 255.0``
-  - ``8``: ``offensive_vs_my_active / 4.0``
-  - ``9``: ``defensive_vs_my_active / 4.0``
+  - ``24:31``: active Gen 1 Randbats Bayesian beliefs (``prob_sleep``, ``prob_para``,
+    ``prob_explosion``, ``prob_recovery``, ``prob_setup``, ``prob_freeze_ice``,
+    ``expected_unrevealed_max_dmg``)
+- ``[75:151]``  My moves (``4 * 19 = 76``)
+- ``[151:196]`` My bench (``5 * 9 = 45``)
+- ``[196:276]`` Opponent bench (``5 * 16 = 80``):
+  - ``0..9``: v3 opponent bench features
+  - ``10:16``: opponent bench threat beliefs (``prob_sleep``, ``prob_para``,
+    ``prob_explosion``, ``prob_recovery``, ``prob_setup``, ``prob_freeze_ice``)
+- ``[276:324]`` Multi-turn sliding window history (``4 * 12 = 48``, ``t-1 .. t-4``):
+  - ``exists``, ``my_was_switch``, ``my_used_status``, ``my_used_recovery``,
+    ``my_dmg_dealt_frac``, ``opp_was_switch``, ``opp_used_status``,
+    ``opp_used_recovery``, ``opp_dmg_dealt_frac``, ``my_fainted_event``,
+    ``opp_fainted_event``, ``status_inflicted_event``
 
-Legacy v2 layout (``FEATURE_DIM_V2 = 156``) is preserved via ``encode_battle_state_v2``.
+Legacy layouts are preserved via ``encode_battle_state_v3`` (``FEATURE_DIM_V3 = 233``)
+and ``encode_battle_state_v2`` (``FEATURE_DIM_V2 = 156``).
 """
 
 from __future__ import annotations
@@ -46,9 +39,12 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from poke_harness.core.state import (
+    HISTORY_FEAT_DIM,
+    HISTORY_SLOTS,
     ActivePokemonState,
     BattleState,
     BenchPokemonState,
+    HistoryTurnState,
     MoveInfo,
     OpponentBenchPokemonState,
 )
@@ -82,18 +78,36 @@ FEATURE_DIM_V2: int = (
     + NUM_BENCH_SLOTS * BENCH_FEAT_DIM_V2
 )
 
-# v3 dimensions
-GLOBAL_FEATURE_DIM: int = 8
+# v3 dimensions (preserved bit-identical)
+GLOBAL_FEATURE_DIM_V3: int = 8
 ACTIVE_VOLATILE_DIM: int = 6
 OPP_THREAT_DIM: int = 4
 MOVE_FEATURE_DIM: int = 19
 BENCH_FEATURE_DIM: int = 9
-OPP_BENCH_FEATURE_DIM: int = 10
+OPP_BENCH_FEATURE_DIM_V3: int = 10
+CONTEXT_DIM_V3: int = (
+    GLOBAL_FEATURE_DIM_V3
+    + (ACTIVE_FEATURE_DIM + MY_ACTIVE_MATCHUP_DIM + ACTIVE_VOLATILE_DIM + OPP_THREAT_DIM)
+    + (ACTIVE_FEATURE_DIM + ACTIVE_VOLATILE_DIM)
+)
+FEATURE_DIM_V3: int = (
+    CONTEXT_DIM_V3
+    + NUM_MOVE_SLOTS * MOVE_FEATURE_DIM
+    + NUM_BENCH_SLOTS * BENCH_FEATURE_DIM
+    + NUM_OPP_BENCH_SLOTS * OPP_BENCH_FEATURE_DIM_V3
+)
+
+# v4 dimensions
+GLOBAL_TEMPORAL_DIM: int = 6
+GLOBAL_FEATURE_DIM: int = GLOBAL_FEATURE_DIM_V3 + GLOBAL_TEMPORAL_DIM
+OPP_ACTIVE_BELIEF_DIM: int = 7
+OPP_BENCH_BELIEF_DIM: int = 6
+OPP_BENCH_FEATURE_DIM: int = OPP_BENCH_FEATURE_DIM_V3 + OPP_BENCH_BELIEF_DIM
 
 CONTEXT_DIM: int = (
     GLOBAL_FEATURE_DIM
     + (ACTIVE_FEATURE_DIM + MY_ACTIVE_MATCHUP_DIM + ACTIVE_VOLATILE_DIM + OPP_THREAT_DIM)
-    + (ACTIVE_FEATURE_DIM + ACTIVE_VOLATILE_DIM)
+    + (ACTIVE_FEATURE_DIM + ACTIVE_VOLATILE_DIM + OPP_ACTIVE_BELIEF_DIM)
 )
 MOVE_SLOTS: int = NUM_MOVE_SLOTS
 MOVE_FEAT_DIM: int = MOVE_FEATURE_DIM
@@ -111,6 +125,7 @@ FEATURE_DIM: int = (
     + MOVE_SLOTS * MOVE_FEAT_DIM
     + BENCH_SLOTS * BENCH_FEAT_DIM
     + OPP_BENCH_SLOTS * OPP_BENCH_FEAT_DIM
+    + HISTORY_SLOTS * HISTORY_FEAT_DIM
 )
 
 assert (
@@ -118,9 +133,11 @@ assert (
     + MOVE_SLOTS * MOVE_FEAT_DIM
     + BENCH_SLOTS * BENCH_FEAT_DIM
     + OPP_BENCH_SLOTS * OPP_BENCH_FEAT_DIM
+    + HISTORY_SLOTS * HISTORY_FEAT_DIM
     == FEATURE_DIM
 )
-assert FEATURE_DIM == 233
+assert FEATURE_DIM == 324
+assert FEATURE_DIM_V3 == 233
 assert FEATURE_DIM_V2 == 156
 
 _STATUS_INDEX: dict[str, int] = {status: idx for idx, status in enumerate(STATUS_ORDER)}
@@ -167,6 +184,18 @@ def _encode_active_volatiles(
     out[offset + 3] = 1.0 if pokemon.is_trapped else 0.0
     out[offset + 4] = 1.0 if pokemon.has_reflect else 0.0
     out[offset + 5] = 1.0 if pokemon.has_light_screen else 0.0
+
+
+def _encode_opp_active_beliefs(
+    pokemon: ActivePokemonState, out: np.ndarray, offset: int
+) -> None:
+    out[offset] = _clip01(float(pokemon.prob_sleep))
+    out[offset + 1] = _clip01(float(pokemon.prob_para))
+    out[offset + 2] = _clip01(float(pokemon.prob_explosion))
+    out[offset + 3] = _clip01(float(pokemon.prob_recovery))
+    out[offset + 4] = _clip01(float(pokemon.prob_setup))
+    out[offset + 5] = _clip01(float(pokemon.prob_freeze_ice))
+    out[offset + 6] = _clip01(float(pokemon.expected_unrevealed_max_dmg))
 
 
 def _encode_move_base(move: MoveInfo, out: np.ndarray, offset: int) -> None:
@@ -217,7 +246,7 @@ def _encode_bench(pokemon: BenchPokemonState, out: np.ndarray, offset: int) -> N
     out[offset + 8] = 1.0 if pokemon.is_burned_or_poisoned else 0.0
 
 
-def _encode_opp_bench(
+def _encode_opp_bench_v3(
     pokemon: OpponentBenchPokemonState, out: np.ndarray, offset: int
 ) -> None:
     out[offset] = 1.0
@@ -230,6 +259,65 @@ def _encode_opp_bench(
     out[offset + 7] = _clip01(float(pokemon.base_hp) / 255.0)
     out[offset + 8] = _clip01(float(pokemon.offensive_vs_my_active) / 4.0)
     out[offset + 9] = _clip01(float(pokemon.defensive_vs_my_active) / 4.0)
+
+
+def _encode_opp_bench(
+    pokemon: OpponentBenchPokemonState, out: np.ndarray, offset: int
+) -> None:
+    _encode_opp_bench_v3(pokemon, out, offset)
+    out[offset + 10] = _clip01(float(pokemon.prob_sleep))
+    out[offset + 11] = _clip01(float(pokemon.prob_para))
+    out[offset + 12] = _clip01(float(pokemon.prob_explosion))
+    out[offset + 13] = _clip01(float(pokemon.prob_recovery))
+    out[offset + 14] = _clip01(float(pokemon.prob_setup))
+    out[offset + 15] = _clip01(float(pokemon.prob_freeze_ice))
+
+
+def _encode_history_turn(
+    turn_state: HistoryTurnState, out: np.ndarray, offset: int
+) -> None:
+    out[offset] = _clip01(float(turn_state.exists))
+    out[offset + 1] = _clip01(float(turn_state.my_was_switch))
+    out[offset + 2] = _clip01(float(turn_state.my_used_status))
+    out[offset + 3] = _clip01(float(turn_state.my_used_recovery))
+    out[offset + 4] = _clip01(float(turn_state.my_dmg_dealt_frac))
+    out[offset + 5] = _clip01(float(turn_state.opp_was_switch))
+    out[offset + 6] = _clip01(float(turn_state.opp_used_status))
+    out[offset + 7] = _clip01(float(turn_state.opp_used_recovery))
+    out[offset + 8] = _clip01(float(turn_state.opp_dmg_dealt_frac))
+    out[offset + 9] = _clip01(float(turn_state.my_fainted_event))
+    out[offset + 10] = _clip01(float(turn_state.opp_fainted_event))
+    out[offset + 11] = _clip01(float(turn_state.status_inflicted_event))
+
+
+def _encode_global_v3(state: BattleState, vec: np.ndarray) -> None:
+    my_remaining = (1 if state.my_active.hp_fraction > 0.0 else 0) + sum(
+        1 for p in state.my_bench if not p.fainted
+    )
+    vec[0] = 1.0 if state.force_switch else 0.0
+    vec[1] = _clip01(my_remaining / 6.0)
+    vec[2] = _clip01(float(state.opponent_remaining_pokemon) / 6.0)
+    vec[3] = _clip01(float(state.turn) / 100.0)
+    vec[4] = 1.0 if state.opponent_has_sleep else 0.0
+    vec[5] = _clip01(float(state.outspeeds))
+    vec[6] = 1.0 if state.opponent_has_freeze else 0.0
+    vec[7] = _clip01(float(state.opp_unrevealed_count) / 6.0)
+
+
+def _encode_my_active_v3(state: BattleState, vec: np.ndarray, offset: int) -> int:
+    _encode_active(state.my_active, vec, offset)
+    offset += ACTIVE_FEATURE_DIM
+    vec[offset] = _clip01(float(state.my_active.offensive_multiplier) / 4.0)
+    vec[offset + 1] = _clip01(float(state.my_active.defensive_multiplier) / 4.0)
+    offset += MY_ACTIVE_MATCHUP_DIM
+    _encode_active_volatiles(state.my_active, vec, offset)
+    offset += ACTIVE_VOLATILE_DIM
+    vec[offset] = _clip01(float(state.opp_max_expected_damage))
+    vec[offset + 1] = 1.0 if state.opp_can_ko_me else 0.0
+    vec[offset + 2] = 1.0 if state.opp_has_revealed_recovery else 0.0
+    vec[offset + 3] = 1.0 if state.opp_has_revealed_status else 0.0
+    offset += OPP_THREAT_DIM
+    return offset
 
 
 def encode_battle_state_v2(state: BattleState) -> np.ndarray:
@@ -268,35 +356,14 @@ def encode_battle_state_v2(state: BattleState) -> np.ndarray:
     return vec
 
 
-def encode_battle_state(state: BattleState) -> np.ndarray:
-    """Encode a ``BattleState`` into a fixed-size v3 ``float32`` vector in ``[0.0, 1.0]``."""
-    vec = np.zeros(FEATURE_DIM, dtype=np.float32)
+def encode_battle_state_v3(state: BattleState) -> np.ndarray:
+    """Encode a ``BattleState`` into the legacy v3 233-dim ``float32`` vector in ``[0.0, 1.0]``."""
+    vec = np.zeros(FEATURE_DIM_V3, dtype=np.float32)
 
-    my_remaining = (1 if state.my_active.hp_fraction > 0.0 else 0) + sum(
-        1 for p in state.my_bench if not p.fainted
-    )
-    vec[0] = 1.0 if state.force_switch else 0.0
-    vec[1] = _clip01(my_remaining / 6.0)
-    vec[2] = _clip01(float(state.opponent_remaining_pokemon) / 6.0)
-    vec[3] = _clip01(float(state.turn) / 100.0)
-    vec[4] = 1.0 if state.opponent_has_sleep else 0.0
-    vec[5] = _clip01(float(state.outspeeds))
-    vec[6] = 1.0 if state.opponent_has_freeze else 0.0
-    vec[7] = _clip01(float(state.opp_unrevealed_count) / 6.0)
+    _encode_global_v3(state, vec)
 
-    offset = GLOBAL_FEATURE_DIM
-    _encode_active(state.my_active, vec, offset)
-    offset += ACTIVE_FEATURE_DIM
-    vec[offset] = _clip01(float(state.my_active.offensive_multiplier) / 4.0)
-    vec[offset + 1] = _clip01(float(state.my_active.defensive_multiplier) / 4.0)
-    offset += MY_ACTIVE_MATCHUP_DIM
-    _encode_active_volatiles(state.my_active, vec, offset)
-    offset += ACTIVE_VOLATILE_DIM
-    vec[offset] = _clip01(float(state.opp_max_expected_damage))
-    vec[offset + 1] = 1.0 if state.opp_can_ko_me else 0.0
-    vec[offset + 2] = 1.0 if state.opp_has_revealed_recovery else 0.0
-    vec[offset + 3] = 1.0 if state.opp_has_revealed_status else 0.0
-    offset += OPP_THREAT_DIM
+    offset = GLOBAL_FEATURE_DIM_V3
+    offset = _encode_my_active_v3(state, vec, offset)
 
     _encode_active(state.opponent_active, vec, offset)
     offset += ACTIVE_FEATURE_DIM
@@ -312,7 +379,49 @@ def encode_battle_state(state: BattleState) -> np.ndarray:
     offset += NUM_BENCH_SLOTS * BENCH_FEATURE_DIM
 
     for slot, opp_bench_mon in enumerate(state.opponent_bench[:NUM_OPP_BENCH_SLOTS]):
+        _encode_opp_bench_v3(opp_bench_mon, vec, offset + slot * OPP_BENCH_FEATURE_DIM_V3)
+
+    np.nan_to_num(vec, copy=False, nan=0.0, posinf=1.0, neginf=0.0)
+    np.clip(vec, 0.0, 1.0, out=vec)
+    return vec
+
+
+def encode_battle_state(state: BattleState) -> np.ndarray:
+    """Encode a ``BattleState`` into a fixed-size v4 (324-dim) ``float32`` vector in ``[0.0, 1.0]``."""
+    vec = np.zeros(FEATURE_DIM, dtype=np.float32)
+
+    _encode_global_v3(state, vec)
+    vec[8] = _clip01(float(state.my_sleep_turns_norm))
+    vec[9] = _clip01(float(state.opp_sleep_turns_norm))
+    vec[10] = _clip01(float(state.my_toxic_counter_norm))
+    vec[11] = _clip01(float(state.opp_toxic_counter_norm))
+    vec[12] = 1.0 if state.opp_must_recharge else 0.0
+    vec[13] = _clip01(float(state.my_consecutive_switches_norm))
+
+    offset = GLOBAL_FEATURE_DIM
+    offset = _encode_my_active_v3(state, vec, offset)
+
+    _encode_active(state.opponent_active, vec, offset)
+    offset += ACTIVE_FEATURE_DIM
+    _encode_active_volatiles(state.opponent_active, vec, offset)
+    offset += ACTIVE_VOLATILE_DIM
+    _encode_opp_active_beliefs(state.opponent_active, vec, offset)
+    offset += OPP_ACTIVE_BELIEF_DIM
+
+    for slot, move in enumerate(state.my_moves[:NUM_MOVE_SLOTS]):
+        _encode_move(move, vec, offset + slot * MOVE_FEATURE_DIM)
+    offset += NUM_MOVE_SLOTS * MOVE_FEATURE_DIM
+
+    for slot, bench_mon in enumerate(state.my_bench[:NUM_BENCH_SLOTS]):
+        _encode_bench(bench_mon, vec, offset + slot * BENCH_FEATURE_DIM)
+    offset += NUM_BENCH_SLOTS * BENCH_FEATURE_DIM
+
+    for slot, opp_bench_mon in enumerate(state.opponent_bench[:NUM_OPP_BENCH_SLOTS]):
         _encode_opp_bench(opp_bench_mon, vec, offset + slot * OPP_BENCH_FEATURE_DIM)
+    offset += NUM_OPP_BENCH_SLOTS * OPP_BENCH_FEATURE_DIM
+
+    for slot, hist_turn in enumerate(state.history[:HISTORY_SLOTS]):
+        _encode_history_turn(hist_turn, vec, offset + slot * HISTORY_FEAT_DIM)
 
     np.nan_to_num(vec, copy=False, nan=0.0, posinf=1.0, neginf=0.0)
     np.clip(vec, 0.0, 1.0, out=vec)
@@ -320,14 +429,16 @@ def encode_battle_state(state: BattleState) -> np.ndarray:
 
 
 def encode_battle_state_for_dim(state: BattleState, feature_dim: int) -> np.ndarray:
-    """Dispatch state encoding to v3 (233) or legacy v2 (156) based on model feature_dim."""
+    """Dispatch state encoding to v4 (324), v3 (233), or legacy v2 (156) based on model feature_dim."""
     if feature_dim == FEATURE_DIM:
         return encode_battle_state(state)
+    if feature_dim == FEATURE_DIM_V3:
+        return encode_battle_state_v3(state)
     if feature_dim == FEATURE_DIM_V2:
         return encode_battle_state_v2(state)
     raise ValueError(
         f"Unsupported model feature_dim={feature_dim}. "
-        f"Expected {FEATURE_DIM} (v3) or {FEATURE_DIM_V2} (v2)."
+        f"Expected {FEATURE_DIM} (v4), {FEATURE_DIM_V3} (v3), or {FEATURE_DIM_V2} (v2)."
     )
 
 

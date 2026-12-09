@@ -44,12 +44,40 @@ LLM_EXCLUDED_MOVE_FIELDS: frozenset[str] = frozenset(
 )
 
 
+_LLM_BELIEF_FIELDS: set[str] = {
+    "prob_sleep",
+    "prob_para",
+    "prob_explosion",
+    "prob_recovery",
+    "prob_setup",
+    "prob_freeze_ice",
+    "expected_unrevealed_max_dmg",
+}
+_LLM_BENCH_BELIEF_FIELDS: set[str] = {
+    "prob_sleep",
+    "prob_para",
+    "prob_explosion",
+    "prob_recovery",
+    "prob_setup",
+    "prob_freeze_ice",
+}
+
+
 def serialize_state_for_llm(state: BattleState) -> str:
     """Serialize ``BattleState`` for the LLM prompt without redundant move boolean flags."""
     payload = state.model_dump(
         exclude={
+            "history": True,
+            "my_sleep_turns_norm": True,
+            "opp_sleep_turns_norm": True,
+            "my_toxic_counter_norm": True,
+            "opp_toxic_counter_norm": True,
+            "opp_must_recharge": True,
+            "my_consecutive_switches_norm": True,
             "my_moves": {"__all__": set(LLM_EXCLUDED_MOVE_FIELDS)},
-            "opponent_active": {"offensive_multiplier", "defensive_multiplier"},
+            "my_active": _LLM_BELIEF_FIELDS,
+            "opponent_active": {"offensive_multiplier", "defensive_multiplier", *_LLM_BELIEF_FIELDS},
+            "opponent_bench": {"__all__": _LLM_BENCH_BELIEF_FIELDS},
         }
     )
     return json.dumps(payload, separators=(",", ":"))

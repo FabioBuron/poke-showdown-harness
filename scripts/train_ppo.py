@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import copy
 import gc
 import os
 import random
@@ -40,7 +41,12 @@ from poke_harness.core.state import (
     BattleState,
     BenchPokemonState,
     _extract_level,
+    cleanup_battle_history,
     extract_battle_state,
+)
+from poke_harness.training.parallel_rollout import (
+    ParallelRolloutCoordinator,
+    parse_showdown_ports,
 )
 from poke_harness.training.ppo import (
     PPOConfig,
@@ -49,7 +55,11 @@ from poke_harness.training.ppo import (
     compute_turn_reward,
     resolve_device,
 )
-from poke_harness.training.selfplay import SelfPlayPoolPlayer, SnapshotPool
+from poke_harness.training.selfplay import (
+    SelfPlayPoolPlayer,
+    SnapshotPool,
+    clone_state_dict_cpu,
+)
 
 DEFAULT_BATTLE_FORMAT = "gen1randombattle"
 
@@ -253,6 +263,15 @@ class PPOTrainingPlayer(Player):
         self._pool_wins: deque[int] = deque(maxlen=100)
         self._current_opponent_kind: str | None = None
         self._current_opponent: Player | None = None
+        if trainer.device.type != "cpu":
+            self._inference_device = torch.device("cpu")
+            self._inference_model: PolicyNet = copy.deepcopy(trainer.model).to("cpu")
+            self._inference_model.eval()
+            for param in self._inference_model.parameters():
+                param.requires_grad_(False)
+        else:
+            self._inference_device = trainer.device
+            self._inference_model = trainer.model
         self.last_metrics: dict[str, float] = {
             "policy_loss": 0.0,
             "value_loss": 0.0,
@@ -282,21 +301,29 @@ class PPOTrainingPlayer(Player):
         self.current_lr = lr
         return lr
 
+    def _sync_inference_model(self) -> None:
+        if self._inference_model is not self.trainer.model:
+            self._inference_model.load_state_dict(
+                clone_state_dict_cpu(self.trainer.model.state_dict())
+            )
+            self._inference_model.eval()
+
     def _run_update(self, last_value: float) -> dict[str, float]:
         self._apply_linear_lr()
         metrics = self.trainer.update(self.buffer, last_value=last_value)
         self.buffer.clear()
+        self._sync_inference_model()
         self.last_metrics = metrics
         self.updates_completed += 1
         return metrics
 
     def _estimate_value(self, obs: np.ndarray) -> float:
-        self.trainer.model.eval()
+        self._inference_model.eval()
         with torch.no_grad():
             obs_t = torch.as_tensor(
-                obs, dtype=torch.float32, device=self.trainer.device
+                obs, dtype=torch.float32, device=self._inference_device
             ).unsqueeze(0)
-            _, value_t = self.trainer.model(obs_t)
+            _, value_t = self._inference_model(obs_t)
         return float(value_t.item())
 
     def flush(self) -> dict[str, float] | None:
@@ -358,18 +385,18 @@ class PPOTrainingPlayer(Player):
         if not mask.any():
             return self.choose_random_move(battle)
 
-        self.trainer.model.eval()
+        self._inference_model.eval()
         with torch.no_grad():
             obs_t = torch.as_tensor(
-                obs, dtype=torch.float32, device=self.trainer.device
+                obs, dtype=torch.float32, device=self._inference_device
             ).unsqueeze(0)
             priv_obs_t = torch.as_tensor(
-                priv_obs, dtype=torch.float32, device=self.trainer.device
+                priv_obs, dtype=torch.float32, device=self._inference_device
             ).unsqueeze(0)
             mask_t = torch.as_tensor(
-                mask, dtype=torch.bool, device=self.trainer.device
+                mask, dtype=torch.bool, device=self._inference_device
             ).unsqueeze(0)
-            action_t, log_prob_t, value_t = self.trainer.model.act(
+            action_t, log_prob_t, value_t = self._inference_model.act(
                 obs_t,
                 mask_t,
                 deterministic=False,
@@ -465,6 +492,8 @@ class PPOTrainingPlayer(Player):
                 last_value,
                 True,
             )
+
+        cleanup_battle_history(getattr(battle, "battle_tag", None))
 
         for obs_s, priv_s, mask_s, action_s, lp_s, rew_s, val_s, done_s in traj:
             self.buffer.add(
@@ -633,8 +662,15 @@ def build_opponent(
     raise ValueError(f"Unsupported opponent '{name}'. Expected 'random' or 'heuristic'.")
 
 
-async def run_training(args: argparse.Namespace) -> None:
-    """Run online PPO training against the selected Showdown opponent."""
+def _resolve_ports(args: argparse.Namespace) -> list[int]:
+    """Resolve effective Showdown port list from ``--showdown-ports`` and ``--port``."""
+    raw_ports = getattr(args, "showdown_ports", "8001")
+    if raw_ports != "8001" or str(args.port) == "8001":
+        return parse_showdown_ports(raw_ports)
+    return parse_showdown_ports(str(args.port))
+
+
+def _build_trainer_for_args(args: argparse.Namespace) -> tuple[str, PolicyNet, PPOTrainer]:
     device = resolve_device(args.device)
     print(f"Using device: {device}", flush=True)
     hidden_sizes = _parse_hidden_sizes(args.hidden_sizes)
@@ -655,10 +691,51 @@ async def run_training(args: argparse.Namespace) -> None:
         shaping_weight=args.shaping_weight,
     )
     trainer = PPOTrainer(model=model, config=config, device=device)
+    return device, model, trainer
+
+
+def _run_parallel_training(args: argparse.Namespace, ports: list[int]) -> None:
+    _, _, trainer = _build_trainer_for_args(args)
+    coordinator = ParallelRolloutCoordinator(
+        ports=ports,
+        trainer=trainer,
+        total_episodes=args.episodes,
+        rollout_steps=args.rollout_steps,
+        max_concurrent=args.max_concurrent,
+        opponent=args.opponent,
+        save_path=args.save_path,
+        save_every=args.save_every,
+        backup_dir=args.backup_dir,
+        initial_lr=args.lr,
+        min_lr=args.min_lr,
+        pbrs_start=args.pbrs_start,
+        pbrs_end=args.pbrs_end,
+        selfplay_chunk=args.selfplay_chunk,
+        anchor_prob=args.anchor_prob,
+        snapshot_every=args.snapshot_every,
+        pool_size=args.pool_size,
+        latest_prob=args.latest_prob,
+        pool_mode=args.pool_mode,
+        pfsp_power=args.pfsp_power,
+        selfplay_deterministic=args.selfplay_deterministic,
+        seed_pool=args.seed_pool,
+        battle_format=DEFAULT_BATTLE_FORMAT,
+    )
+    coordinator.run()
+
+
+async def run_training(args: argparse.Namespace) -> None:
+    """Run online PPO training against the selected Showdown opponent."""
+    ports = _resolve_ports(args)
+    if len(ports) > 1:
+        _run_parallel_training(args, ports)
+        return
+
+    _, model, trainer = _build_trainer_for_args(args)
     buffer = RolloutBuffer()
 
     server_config = ServerConfiguration(
-        websocket_url=f"ws://127.0.0.1:{args.port}/showdown/websocket",
+        websocket_url=f"ws://127.0.0.1:{ports[0]}/showdown/websocket",
         authentication_url=LocalhostServerConfiguration.authentication_url,
     )
     if args.episodes <= 10:
@@ -683,7 +760,7 @@ async def run_training(args: argparse.Namespace) -> None:
         pool_opponent = SelfPlayPoolPlayer(
             model=model,
             deterministic=args.selfplay_deterministic,
-            device=device,
+            device="cpu",
             battle_format=DEFAULT_BATTLE_FORMAT,
             server_configuration=server_config,
             account_configuration=pool_account,
@@ -697,7 +774,7 @@ async def run_training(args: argparse.Namespace) -> None:
         )
         seen_seed_tags: dict[str, int] = {}
         for seed_path in args.seed_pool:
-            seed_model = load_checkpoint(seed_path, device=device)
+            seed_model = load_checkpoint(seed_path, device="cpu")
             seed_model.eval()
             for param in seed_model.parameters():
                 param.requires_grad_(False)
@@ -942,6 +1019,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Local Pokémon Showdown port (default: SHOWDOWN_PORT or 8001).",
     )
     parser.add_argument(
+        "--showdown-ports",
+        type=str,
+        default="8001",
+        help="Comma-separated Pokémon Showdown ports for multi-shard rollout (default: '8001').",
+    )
+    parser.add_argument(
         "--anchor-prob",
         type=float,
         default=0.25,
@@ -1066,6 +1149,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--pbrs-end must be >= 0.0.")
     if args.pfsp_power < 0.0:
         parser.error("--pfsp-power must be >= 0.0.")
+    try:
+        parse_showdown_ports(args.showdown_ports)
+    except ValueError as exc:
+        parser.error(str(exc))
     _parse_hidden_sizes(args.hidden_sizes)
     return args
 
@@ -1074,7 +1161,11 @@ def main(argv: list[str] | None = None) -> None:
     """CLI entrypoint."""
     load_dotenv()
     args = parse_args(argv)
-    asyncio.run(run_training(args))
+    ports = _resolve_ports(args)
+    if len(ports) > 1:
+        _run_parallel_training(args, ports)
+    else:
+        asyncio.run(run_training(args))
 
 
 if __name__ == "__main__":

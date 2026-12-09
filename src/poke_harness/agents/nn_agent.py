@@ -7,10 +7,12 @@ from typing import Any
 
 import torch
 
+from poke_env.battle import AbstractBattle
+
 from poke_harness.agents.nn_model import load_checkpoint
 from poke_harness.core.features import encode_battle_state_for_dim
 from poke_harness.core.harness import AgentDecision, HarnessPlayer
-from poke_harness.core.state import BattleState
+from poke_harness.core.state import BattleState, cleanup_battle_history
 from poke_harness.core.storage import MetricsStore
 
 
@@ -67,3 +69,9 @@ class NNHarnessPlayer(HarnessPlayer):
             input_tokens=0,
             output_tokens=0,
         )
+
+    def _battle_finished_callback(self, battle: AbstractBattle) -> None:
+        try:
+            super()._battle_finished_callback(battle)
+        finally:
+            cleanup_battle_history(getattr(battle, "battle_tag", None))

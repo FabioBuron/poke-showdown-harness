@@ -1052,6 +1052,26 @@ class TrainPPOScriptTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
+    def test_parse_args_showdown_ports_and_validation(self) -> None:
+        defaults = self.train_ppo.parse_args([])
+        self.assertEqual(defaults.showdown_ports, "8001")
+        self.assertEqual(self.train_ppo._resolve_ports(defaults), [8001])
+
+        multi = self.train_ppo.parse_args(["--showdown-ports", "8001,8002,8003,8004"])
+        self.assertEqual(multi.showdown_ports, "8001,8002,8003,8004")
+        self.assertEqual(self.train_ppo._resolve_ports(multi), [8001, 8002, 8003, 8004])
+
+        single_override = self.train_ppo.parse_args(["--port", "8005"])
+        self.assertEqual(self.train_ppo._resolve_ports(single_override), [8005])
+
+        for bad in (
+            ["--showdown-ports", ""],
+            ["--showdown-ports", "8001,8001"],
+            ["--showdown-ports", "abc"],
+        ):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.train_ppo.parse_args(bad)
+
 
 if __name__ == "__main__":
     unittest.main()

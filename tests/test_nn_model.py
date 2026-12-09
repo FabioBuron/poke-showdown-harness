@@ -22,6 +22,9 @@ from poke_harness.core.features import (
     CONTEXT_DIM,
     FEATURE_DIM,
     FEATURE_DIM_V2,
+    FEATURE_DIM_V3,
+    HISTORY_FEAT_DIM,
+    HISTORY_SLOTS,
     MOVE_FEAT_DIM,
     MOVE_SLOTS,
     OPP_BENCH_FEAT_DIM,
@@ -158,14 +161,19 @@ class SlotActorCriticNetTests(unittest.TestCase):
         x = torch.randn(batch_size, FEATURE_DIM)
         moves_end = CONTEXT_DIM + MOVE_SLOTS * MOVE_FEAT_DIM
         bench_end = moves_end + BENCH_SLOTS * BENCH_FEAT_DIM
+        opp_bench_end = bench_end + OPP_BENCH_SLOTS * OPP_BENCH_FEAT_DIM
         moves = x[:, CONTEXT_DIM:moves_end].reshape(batch_size, MOVE_SLOTS, MOVE_FEAT_DIM)
         bench = x[:, moves_end:bench_end].reshape(batch_size, BENCH_SLOTS, BENCH_FEAT_DIM)
-        opp_bench = x[:, bench_end:].reshape(
+        opp_bench = x[:, bench_end:opp_bench_end].reshape(
             batch_size, OPP_BENCH_SLOTS, OPP_BENCH_FEAT_DIM
+        )
+        history = x[:, opp_bench_end:].reshape(
+            batch_size, HISTORY_SLOTS, HISTORY_FEAT_DIM
         )
         moves[:, :, 0] = 1.0
         bench[:, :, 0] = 1.0
         opp_bench[:, :, 0] = 1.0
+        history[:, :, 0] = 1.0
         return x
 
     @staticmethod
@@ -415,7 +423,8 @@ class EntityTransformerNetTests(unittest.TestCase):
         if single:
             out = out.unsqueeze(0)
         bench_end = CONTEXT_DIM + MOVE_SLOTS * MOVE_FEAT_DIM + BENCH_SLOTS * BENCH_FEAT_DIM
-        opp = out[:, bench_end:].reshape(
+        opp_bench_end = bench_end + OPP_BENCH_SLOTS * OPP_BENCH_FEAT_DIM
+        opp = out[:, bench_end:opp_bench_end].reshape(
             out.shape[0], OPP_BENCH_SLOTS, OPP_BENCH_FEAT_DIM
         )
         tmp = opp[:, slot_a, :].clone()
@@ -597,9 +606,11 @@ class PrivilegedEntityTransformerTests(unittest.TestCase):
         x = torch.rand(batch_size, FEATURE_DIM)
         moves_end = CONTEXT_DIM + MOVE_SLOTS * MOVE_FEAT_DIM
         bench_end = moves_end + BENCH_SLOTS * BENCH_FEAT_DIM
+        opp_bench_end = bench_end + OPP_BENCH_SLOTS * OPP_BENCH_FEAT_DIM
         x[:, CONTEXT_DIM:moves_end].reshape(batch_size, MOVE_SLOTS, MOVE_FEAT_DIM)[:, :, 0] = 1.0
         x[:, moves_end:bench_end].reshape(batch_size, BENCH_SLOTS, BENCH_FEAT_DIM)[:, :, 0] = 1.0
-        x[:, bench_end:].reshape(batch_size, OPP_BENCH_SLOTS, OPP_BENCH_FEAT_DIM)[:, :, 0] = 1.0
+        x[:, bench_end:opp_bench_end].reshape(batch_size, OPP_BENCH_SLOTS, OPP_BENCH_FEAT_DIM)[:, :, 0] = 1.0
+        x[:, opp_bench_end:].reshape(batch_size, HISTORY_SLOTS, HISTORY_FEAT_DIM)[:, :, 0] = 1.0
         return x
 
     def _sample_priv(self, batch_size: int = 4, seed: int = 7) -> torch.Tensor:
@@ -662,6 +673,7 @@ class PrivilegedEntityTransformerTests(unittest.TestCase):
         x_perm = x.clone()
         moves_end = CONTEXT_DIM + MOVE_SLOTS * MOVE_FEAT_DIM
         bench_end = moves_end + BENCH_SLOTS * BENCH_FEAT_DIM
+        opp_bench_end = bench_end + OPP_BENCH_SLOTS * OPP_BENCH_FEAT_DIM
         x_perm[:, CONTEXT_DIM:moves_end] = (
             x[:, CONTEXT_DIM:moves_end]
             .reshape(2, MOVE_SLOTS, MOVE_FEAT_DIM)[:, move_perm, :]
@@ -672,8 +684,8 @@ class PrivilegedEntityTransformerTests(unittest.TestCase):
             .reshape(2, BENCH_SLOTS, BENCH_FEAT_DIM)[:, bench_perm, :]
             .reshape(2, -1)
         )
-        x_perm[:, bench_end:] = (
-            x[:, bench_end:]
+        x_perm[:, bench_end:opp_bench_end] = (
+            x[:, bench_end:opp_bench_end]
             .reshape(2, OPP_BENCH_SLOTS, OPP_BENCH_FEAT_DIM)[:, opp_perm, :]
             .reshape(2, -1)
         )
@@ -714,8 +726,15 @@ class PrivilegedEntityTransformerTests(unittest.TestCase):
             self.assertTrue(torch.allclose(l1, l2, atol=1e-6))
             self.assertTrue(torch.allclose(v1, v2, atol=1e-6))
 
-            # Simulate legacy transformer checkpoint without use_privileged_critic key
-            legacy_model = EntityTransformerNet(d_model=64, n_heads=4, n_layers=2, use_privileged_critic=False)
+            # Simulate legacy v3 transformer checkpoint without use_privileged_critic or history_slots keys
+            legacy_model = EntityTransformerNet(
+                d_model=64,
+                n_heads=4,
+                n_layers=2,
+                history_slots=0,
+                history_dim=0,
+                use_privileged_critic=False,
+            )
             legacy_ckpt = Path(tmp) / "legacy.pt"
             payload = {
                 "arch": "transformer",
@@ -739,6 +758,59 @@ class PrivilegedEntityTransformerTests(unittest.TestCase):
             loaded_legacy = load_checkpoint(legacy_ckpt, device="cpu")
             assert isinstance(loaded_legacy, EntityTransformerNet)
             self.assertFalse(loaded_legacy.use_privileged_critic)
+
+    def test_v4_19_tokens_history_order_sensitivity_and_existing_v3_v2_checkpoints(self) -> None:
+        torch.manual_seed(99)
+        model = EntityTransformerNet(d_model=64, n_heads=4, n_layers=2, use_privileged_critic=True)
+        model.eval()
+        self.assertEqual(model.feature_dim, FEATURE_DIM)
+        self.assertEqual(model.entity_type_emb.num_embeddings, 5)
+        self.assertEqual(model.entity_type_ids.numel(), 19)
+        self.assertIsNotNone(model.history_proj)
+        self.assertIsNotNone(model.history_pos_emb)
+
+        x = self._sample_obs(batch_size=2)
+        priv = self._sample_priv(batch_size=2, seed=5)
+        hist_start = (
+            CONTEXT_DIM
+            + MOVE_SLOTS * MOVE_FEAT_DIM
+            + BENCH_SLOTS * BENCH_FEAT_DIM
+            + OPP_BENCH_SLOTS * OPP_BENCH_FEAT_DIM
+        )
+        # Swap history t-1 (slot 0) and t-2 (slot 1): outputs MUST differ via temporal pos emb
+        x_hist_swapped = x.clone()
+        hist = x_hist_swapped[:, hist_start:].reshape(2, HISTORY_SLOTS, HISTORY_FEAT_DIM)
+        t0 = hist[:, 0, :].clone()
+        hist[:, 0, :] = hist[:, 1, :]
+        hist[:, 1, :] = t0
+
+        with torch.no_grad():
+            logits, val = model(x, privileged_x=priv)
+            logits_hs, val_hs = model(x_hist_swapped, privileged_x=priv)
+        self.assertFalse(torch.allclose(logits, logits_hs, atol=1e-5))
+        self.assertFalse(torch.allclose(val, val_hs, atol=1e-5))
+
+        # Verify existing v3 & v2 checkpoints on disk load & run forward pass cleanly
+        v3_ckpt = Path("models/nn_trans_medium_v2.pt")
+        if v3_ckpt.exists():
+            m_v3 = load_checkpoint(v3_ckpt, device="cpu")
+            self.assertEqual(m_v3.feature_dim, FEATURE_DIM_V3)
+            assert isinstance(m_v3, EntityTransformerNet)
+            self.assertEqual(m_v3.history_slots, 0)
+            self.assertEqual(m_v3.entity_type_ids.numel(), 15)
+            with torch.no_grad():
+                l3, v3 = m_v3(torch.zeros(2, FEATURE_DIM_V3))
+            self.assertEqual(l3.shape, (2, ACTION_SPACE_SIZE))
+            self.assertEqual(v3.shape, (2,))
+
+        v2_ckpt = Path("models/nn_medium_sp2.pt")
+        if v2_ckpt.exists():
+            m_v2 = load_checkpoint(v2_ckpt, device="cpu")
+            self.assertEqual(m_v2.feature_dim, FEATURE_DIM_V2)
+            with torch.no_grad():
+                l2, v2 = m_v2(torch.zeros(2, FEATURE_DIM_V2))
+            self.assertEqual(l2.shape, (2, ACTION_SPACE_SIZE))
+            self.assertEqual(v2.shape, (2,))
 
 
 if __name__ == "__main__":

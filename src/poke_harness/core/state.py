@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections import OrderedDict, deque
+from dataclasses import dataclass, field
 from typing import Literal, cast
 
 from poke_env.battle import (
@@ -15,8 +17,26 @@ from poke_env.battle import (
 )
 from pydantic import BaseModel, Field
 
+from poke_harness.core.gen1_physics import (
+    GEN1_SPECIAL_TYPES as _GEN1_SPECIAL_TYPES,
+    HIGH_CRIT_MOVES as _HIGH_CRIT_MOVES,
+    boost_multiplier as _boost_multiplier,
+    est_max_hp,
+    est_stat,
+    estimate_move_damage_core,
+    extract_level as _extract_level,
+)
+from poke_harness.core.gen1_randbats import (
+    compute_belief_features,
+    compute_bench_threat_beliefs,
+    normalize_id,
+)
 
 MoveCategoryLiteral = Literal["physical", "special", "status"]
+
+HISTORY_SLOTS: int = 4
+HISTORY_FEAT_DIM: int = 12
+_MAX_TRACKED_BATTLES: int = 2048
 
 _TRAPPING_EFFECTS = frozenset(
     {
@@ -29,18 +49,7 @@ _TRAPPING_EFFECTS = frozenset(
     }
 )
 _LIGHT_SCREEN_EFFECT = getattr(Effect, "LIGHT_SCREEN", None)
-_HIGH_CRIT_MOVES = frozenset({"slash", "razorleaf", "crabhammer", "karatechop"})
-_GEN1_SPECIAL_TYPES = frozenset(
-    {
-        PokemonType.FIRE,
-        PokemonType.WATER,
-        PokemonType.GRASS,
-        PokemonType.ELECTRIC,
-        PokemonType.PSYCHIC,
-        PokemonType.ICE,
-        PokemonType.DRAGON,
-    }
-)
+_RECOVERY_MOVE_IDS = frozenset({"recover", "softboiled", "rest"})
 
 
 class MoveInfo(BaseModel):
@@ -85,6 +94,13 @@ class ActivePokemonState(BaseModel):
     is_trapped: bool = False
     has_reflect: bool = False
     has_light_screen: bool = False
+    prob_sleep: float = 0.0
+    prob_para: float = 0.0
+    prob_explosion: float = 0.0
+    prob_recovery: float = 0.0
+    prob_setup: float = 0.0
+    prob_freeze_ice: float = 0.0
+    expected_unrevealed_max_dmg: float = 0.0
 
 
 class BenchPokemonState(BaseModel):
@@ -113,6 +129,27 @@ class OpponentBenchPokemonState(BaseModel):
     base_hp: int = 80
     offensive_vs_my_active: float = 1.0
     defensive_vs_my_active: float = 1.0
+    prob_sleep: float = 0.0
+    prob_para: float = 0.0
+    prob_explosion: float = 0.0
+    prob_recovery: float = 0.0
+    prob_setup: float = 0.0
+    prob_freeze_ice: float = 0.0
+
+
+class HistoryTurnState(BaseModel):
+    exists: float = 1.0
+    my_was_switch: float = 0.0
+    my_used_status: float = 0.0
+    my_used_recovery: float = 0.0
+    my_dmg_dealt_frac: float = 0.0
+    opp_was_switch: float = 0.0
+    opp_used_status: float = 0.0
+    opp_used_recovery: float = 0.0
+    opp_dmg_dealt_frac: float = 0.0
+    my_fainted_event: float = 0.0
+    opp_fainted_event: float = 0.0
+    status_inflicted_event: float = 0.0
 
 
 class BattleState(BaseModel):
@@ -132,6 +169,508 @@ class BattleState(BaseModel):
     opp_has_revealed_recovery: bool = False
     opp_has_revealed_status: bool = False
     opponent_bench: list[OpponentBenchPokemonState] = Field(default_factory=list)
+    my_sleep_turns_norm: float = 0.0
+    opp_sleep_turns_norm: float = 0.0
+    my_toxic_counter_norm: float = 0.0
+    opp_toxic_counter_norm: float = 0.0
+    opp_must_recharge: bool = False
+    my_consecutive_switches_norm: float = 0.0
+    history: list[HistoryTurnState] = Field(default_factory=list)
+
+
+@dataclass
+class _TurnSnapshot:
+    turn: int
+    force_switch: bool
+    my_mon: Pokemon | None
+    my_species_norm: str
+    my_hp: float
+    my_status: str | None
+    my_fainted: bool
+    my_move_pps: dict[str, int]
+    my_fainted_count: int
+    my_team_hps: dict[int, float]
+    my_team_statuses: dict[int, str | None]
+    opp_mon: Pokemon | None
+    opp_species_norm: str
+    opp_hp: float
+    opp_status: str | None
+    opp_fainted: bool
+    opp_move_pps: dict[str, int]
+    opp_fainted_count: int
+    opp_team_hps: dict[int, float]
+    opp_team_statuses: dict[int, str | None]
+
+
+@dataclass
+class _BattleMemory:
+    last_turn: int = -1
+    my_sleep_turns: int = 0
+    opp_sleep_turns: int = 0
+    my_toxic_turns: int = 0
+    opp_toxic_turns: int = 0
+    my_consecutive_switches: int = 0
+    opp_must_recharge: bool = False
+    history: deque[HistoryTurnState] = field(
+        default_factory=lambda: deque(maxlen=HISTORY_SLOTS)
+    )
+    last_snapshot: _TurnSnapshot | None = None
+
+
+def _clip01(value: float) -> float:
+    return min(1.0, max(0.0, float(value)))
+
+
+def _is_same_pokemon(
+    curr_mon: Pokemon,
+    curr_species_norm: str,
+    prev_mon: Pokemon | None,
+    prev_species_norm: str,
+    team_values: list[Pokemon],
+) -> bool:
+    if prev_mon is None:
+        return False
+    if curr_mon is prev_mon:
+        return True
+    if curr_species_norm != prev_species_norm:
+        return False
+    # If the previous instance is still present in team, a distinct instance is a different mon.
+    if any(p is prev_mon for p in team_values):
+        return False
+    return True
+
+
+def _snapshot_move_pps(pokemon: Pokemon) -> dict[str, int]:
+    pps: dict[str, int] = {}
+    moves = getattr(pokemon, "moves", None) or {}
+    for move in moves.values():
+        m_id = normalize_id(getattr(move, "id", ""))
+        pp = getattr(move, "current_pp", None)
+        if m_id and pp is not None:
+            pps[m_id] = int(pp)
+    return pps
+
+
+def _detect_used_move(
+    pokemon: Pokemon,
+    prev_pps: dict[str, int],
+) -> Move | None:
+    moves = getattr(pokemon, "moves", None) or {}
+    for move in moves.values():
+        m_id = normalize_id(getattr(move, "id", ""))
+        curr_pp = getattr(move, "current_pp", None)
+        if m_id and curr_pp is not None and m_id in prev_pps:
+            if int(curr_pp) < prev_pps[m_id]:
+                return move
+    last_move = getattr(pokemon, "last_move", None)
+    if isinstance(last_move, Move):
+        return last_move
+    return None
+
+
+def _is_status_inflicting_move(move: Move | None) -> bool:
+    if move is None:
+        return False
+    status = getattr(move, "status", None)
+    if status is None or _is_self_target(move):
+        return False
+    return status in {Status.SLP, Status.PAR, Status.BRN, Status.PSN, Status.TOX, Status.FRZ}
+
+
+def _is_recovery_move(move: Move | None) -> bool:
+    if move is None:
+        return False
+    m_id = normalize_id(getattr(move, "id", ""))
+    heal = getattr(move, "heal", None)
+    return bool((heal is not None and heal > 0) or m_id in _RECOVERY_MOVE_IDS)
+
+
+def _opp_last_move_id(opp_active: Pokemon) -> str:
+    last_move = getattr(opp_active, "last_move", None)
+    if isinstance(last_move, Move):
+        return normalize_id(last_move.id)
+    if isinstance(last_move, str):
+        return normalize_id(last_move)
+    moves = getattr(opp_active, "moves", None) or {}
+    for move in moves.values():
+        if getattr(move, "is_last_used", False):
+            return normalize_id(getattr(move, "id", ""))
+    return ""
+
+
+class BattleHistoryTracker:
+    """Bounded per-battle temporal memory for Gen 1 counters and 4-turn history."""
+
+    def __init__(self, max_battles: int = _MAX_TRACKED_BATTLES) -> None:
+        if max_battles < 1:
+            raise ValueError(f"max_battles must be >= 1, got {max_battles}")
+        self.max_battles = max_battles
+        self._battles: OrderedDict[str, _BattleMemory] = OrderedDict()
+
+    def __len__(self) -> int:
+        return len(self._battles)
+
+    def cleanup(self, battle_tag: str | None) -> None:
+        """Remove tracked state for ``battle_tag`` if present."""
+        if battle_tag:
+            self._battles.pop(battle_tag, None)
+
+    def clear(self) -> None:
+        """Clear all tracked battle memories."""
+        self._battles.clear()
+
+    def _get_or_create(self, battle_tag: str) -> _BattleMemory:
+        mem = self._battles.get(battle_tag)
+        if mem is None:
+            mem = _BattleMemory()
+            self._battles[battle_tag] = mem
+            while len(self._battles) > self.max_battles:
+                self._battles.popitem(last=False)
+        else:
+            self._battles.move_to_end(battle_tag)
+        return mem
+
+    @staticmethod
+    def _update_counter(
+        prev_count: int,
+        is_active_condition: bool,
+        same_mon: bool,
+        had_condition: bool,
+        turn_advanced: bool,
+        *,
+        reset_on_switch: bool,
+    ) -> int:
+        if not is_active_condition:
+            return 0
+        if reset_on_switch and not same_mon:
+            return 1
+        if turn_advanced:
+            if same_mon and had_condition:
+                return prev_count + 1
+            return 1
+        return prev_count if prev_count > 0 else 1
+
+    def update(
+        self,
+        battle: AbstractBattle,
+        my_active: Pokemon,
+        opp_active: Pokemon,
+        force_switch: bool,
+    ) -> tuple[float, float, float, float, bool, float, list[HistoryTurnState]]:
+        """Update and return temporal counters + 4-turn sliding history for ``battle``."""
+        tag = str(getattr(battle, "battle_tag", None) or "__default__")
+        turn = int(getattr(battle, "turn", 0) or 0)
+        mem = self._get_or_create(tag)
+
+        # Reset memory if turn counter went backwards (e.g. reused battle_tag in tests).
+        if mem.last_turn >= 0 and turn < mem.last_turn:
+            mem = _BattleMemory()
+            self._battles[tag] = mem
+
+        my_team = list((getattr(battle, "team", None) or {}).values())
+        opp_team = list((getattr(battle, "opponent_team", None) or {}).values())
+
+        my_species_norm = normalize_id(my_active.species)
+        opp_species_norm = normalize_id(opp_active.species)
+        my_status = _normalize_status(my_active)
+        opp_status = _normalize_status(opp_active)
+        my_hp = _clip01(float(my_active.current_hp_fraction))
+        opp_hp = _clip01(float(opp_active.current_hp_fraction))
+        my_fainted = bool(getattr(my_active, "fainted", False) or my_hp <= 0.0)
+        opp_fainted = bool(getattr(opp_active, "fainted", False) or opp_hp <= 0.0)
+        my_fainted_count = sum(1 for p in my_team if getattr(p, "fainted", False))
+        opp_fainted_count = sum(1 for p in opp_team if getattr(p, "fainted", False))
+
+        curr_snapshot = _TurnSnapshot(
+            turn=turn,
+            force_switch=force_switch,
+            my_mon=my_active,
+            my_species_norm=my_species_norm,
+            my_hp=my_hp,
+            my_status=my_status,
+            my_fainted=my_fainted,
+            my_move_pps=_snapshot_move_pps(my_active),
+            my_fainted_count=my_fainted_count,
+            my_team_hps={id(p): _clip01(float(p.current_hp_fraction)) for p in my_team},
+            my_team_statuses={id(p): _normalize_status(p) for p in my_team},
+            opp_mon=opp_active,
+            opp_species_norm=opp_species_norm,
+            opp_hp=opp_hp,
+            opp_status=opp_status,
+            opp_fainted=opp_fainted,
+            opp_move_pps=_snapshot_move_pps(opp_active),
+            opp_fainted_count=opp_fainted_count,
+            opp_team_hps={id(p): _clip01(float(p.current_hp_fraction)) for p in opp_team},
+            opp_team_statuses={id(p): _normalize_status(p) for p in opp_team},
+        )
+
+        same_turn = mem.last_turn == turn and mem.last_snapshot is not None
+        if same_turn:
+            opp_must_recharge = bool(getattr(opp_active, "must_recharge", False)) or mem.opp_must_recharge
+            my_slp_sc = int(getattr(my_active, "status_counter", 0) or 0)
+            opp_slp_sc = int(getattr(opp_active, "status_counter", 0) or 0)
+            my_slp_turns = (
+                (my_slp_sc if my_slp_sc > 0 else mem.my_sleep_turns)
+                if my_status == "slp"
+                else 0
+            )
+            opp_slp_turns = (
+                (opp_slp_sc if opp_slp_sc > 0 else mem.opp_sleep_turns)
+                if opp_status == "slp"
+                else 0
+            )
+            my_tox_turns = (
+                (my_slp_sc if my_slp_sc > 0 else mem.my_toxic_turns)
+                if my_status == "tox"
+                else 0
+            )
+            opp_tox_turns = (
+                (opp_slp_sc if opp_slp_sc > 0 else mem.opp_toxic_turns)
+                if opp_status == "tox"
+                else 0
+            )
+            return (
+                min(my_slp_turns, 7) / 7.0,
+                min(opp_slp_turns, 7) / 7.0,
+                min(my_tox_turns, 6) / 6.0,
+                min(opp_tox_turns, 6) / 6.0,
+                opp_must_recharge,
+                min(mem.my_consecutive_switches, 6) / 6.0,
+                list(mem.history),
+            )
+
+        prev = mem.last_snapshot
+        turn_advanced = prev is not None and turn > prev.turn
+
+        my_same_mon = (
+            _is_same_pokemon(
+                my_active, my_species_norm, prev.my_mon, prev.my_species_norm, my_team
+            )
+            if prev is not None
+            else True
+        )
+        opp_same_mon = (
+            _is_same_pokemon(
+                opp_active, opp_species_norm, prev.opp_mon, prev.opp_species_norm, opp_team
+            )
+            if prev is not None
+            else True
+        )
+
+        # Update temporal counters
+        mem.my_sleep_turns = self._update_counter(
+            mem.my_sleep_turns,
+            my_status == "slp",
+            my_same_mon,
+            prev is not None and prev.my_status == "slp",
+            turn_advanced,
+            reset_on_switch=True,
+        )
+        mem.opp_sleep_turns = self._update_counter(
+            mem.opp_sleep_turns,
+            opp_status == "slp",
+            opp_same_mon,
+            prev is not None and prev.opp_status == "slp",
+            turn_advanced,
+            reset_on_switch=True,
+        )
+        mem.my_toxic_turns = self._update_counter(
+            mem.my_toxic_turns,
+            my_status == "tox",
+            my_same_mon,
+            prev is not None and prev.my_status == "tox",
+            turn_advanced,
+            reset_on_switch=True,
+        )
+        mem.opp_toxic_turns = self._update_counter(
+            mem.opp_toxic_turns,
+            opp_status == "tox",
+            opp_same_mon,
+            prev is not None and prev.opp_status == "tox",
+            turn_advanced,
+            reset_on_switch=True,
+        )
+
+        # Evaluate transition from prev -> curr
+        if prev is not None and turn_advanced:
+            prev_my_mon_fainted = prev.my_fainted or (
+                prev.my_mon is not None and bool(getattr(prev.my_mon, "fainted", False))
+            )
+            prev_opp_mon_fainted = prev.opp_fainted or (
+                prev.opp_mon is not None and bool(getattr(prev.opp_mon, "fainted", False))
+            )
+
+            my_voluntary_switch = (
+                not my_same_mon and not prev_my_mon_fainted and not prev.force_switch
+            )
+            opp_voluntary_switch = not opp_same_mon and not prev_opp_mon_fainted
+
+            if my_voluntary_switch:
+                mem.my_consecutive_switches += 1
+            else:
+                mem.my_consecutive_switches = 0
+
+            my_fainted_event = (
+                prev_my_mon_fainted or my_fainted or (my_fainted_count > prev.my_fainted_count)
+            )
+            opp_fainted_event = (
+                prev_opp_mon_fainted or opp_fainted or (opp_fainted_count > prev.opp_fainted_count)
+            )
+
+            my_used_move = (
+                None if my_voluntary_switch else _detect_used_move(my_active, prev.my_move_pps)
+            )
+            opp_used_move = (
+                None if opp_voluntary_switch else _detect_used_move(opp_active, prev.opp_move_pps)
+            )
+
+            # Damage dealt fractions
+            if opp_same_mon:
+                my_dmg_dealt = _clip01(prev.opp_hp - opp_hp)
+            elif prev_opp_mon_fainted:
+                my_dmg_dealt = _clip01(prev.opp_hp)
+            else:
+                prev_incoming_hp = prev.opp_team_hps.get(id(opp_active), 1.0)
+                my_dmg_dealt = _clip01(prev_incoming_hp - opp_hp)
+
+            if my_same_mon:
+                opp_dmg_dealt = _clip01(prev.my_hp - my_hp)
+            elif prev_my_mon_fainted:
+                opp_dmg_dealt = _clip01(prev.my_hp)
+            else:
+                prev_my_incoming_hp = prev.my_team_hps.get(id(my_active), my_hp)
+                opp_dmg_dealt = _clip01(prev_my_incoming_hp - my_hp)
+
+            # Status / recovery usage detection
+            my_inflicted_status = (
+                opp_same_mon
+                and prev.opp_status is None
+                and opp_status not in (None, "fnt")
+            )
+            opp_inflicted_status = (
+                my_same_mon
+                and prev.my_status is None
+                and my_status not in (None, "fnt")
+            )
+            any_new_team_status = any(
+                (
+                    prev.my_team_statuses.get(id(p)) is None
+                    and _normalize_status(p) not in (None, "fnt")
+                )
+                for p in my_team
+            ) or any(
+                (
+                    prev.opp_team_statuses.get(id(p)) is None
+                    and _normalize_status(p) not in (None, "fnt")
+                )
+                for p in opp_team
+            )
+            status_inflicted_event = (
+                my_inflicted_status or opp_inflicted_status or any_new_team_status
+            )
+
+            my_used_status = (
+                (not my_voluntary_switch)
+                and (_is_status_inflicting_move(my_used_move) or my_inflicted_status)
+            )
+            opp_used_status = (
+                (not opp_voluntary_switch)
+                and (_is_status_inflicting_move(opp_used_move) or opp_inflicted_status)
+            )
+
+            my_healed = my_same_mon and (my_hp > prev.my_hp + 1e-6)
+            opp_healed = opp_same_mon and (opp_hp > prev.opp_hp + 1e-6)
+            my_used_recovery = (
+                (not my_voluntary_switch)
+                and (_is_recovery_move(my_used_move) or my_healed)
+            )
+            opp_used_recovery = (
+                (not opp_voluntary_switch)
+                and (_is_recovery_move(opp_used_move) or opp_healed)
+            )
+
+            # Hyper Beam recharge detection on the just-finished turn
+            opp_hb_id = _opp_last_move_id(opp_active)
+            opp_used_hb_pp = (
+                "hyperbeam" in prev.opp_move_pps
+                and curr_snapshot.opp_move_pps.get("hyperbeam", prev.opp_move_pps["hyperbeam"])
+                < prev.opp_move_pps["hyperbeam"]
+            )
+            opp_used_hb_now = (
+                opp_same_mon
+                and not opp_voluntary_switch
+                and opp_hb_id == "hyperbeam"
+                and (opp_used_hb_pp or not mem.opp_must_recharge)
+            )
+            no_ko_on_my_active = not prev_my_mon_fainted and not my_fainted
+            raw_must_recharge = bool(getattr(opp_active, "must_recharge", False))
+            mem.opp_must_recharge = raw_must_recharge or (
+                opp_used_hb_now and no_ko_on_my_active
+            )
+
+            mem.history.appendleft(
+                HistoryTurnState(
+                    exists=1.0,
+                    my_was_switch=1.0 if my_voluntary_switch else 0.0,
+                    my_used_status=1.0 if my_used_status else 0.0,
+                    my_used_recovery=1.0 if my_used_recovery else 0.0,
+                    my_dmg_dealt_frac=my_dmg_dealt,
+                    opp_was_switch=1.0 if opp_voluntary_switch else 0.0,
+                    opp_used_status=1.0 if opp_used_status else 0.0,
+                    opp_used_recovery=1.0 if opp_used_recovery else 0.0,
+                    opp_dmg_dealt_frac=opp_dmg_dealt,
+                    my_fainted_event=1.0 if my_fainted_event else 0.0,
+                    opp_fainted_event=1.0 if opp_fainted_event else 0.0,
+                    status_inflicted_event=1.0 if status_inflicted_event else 0.0,
+                )
+            )
+        else:
+            # First observed turn for this battle_tag
+            mem.opp_must_recharge = bool(getattr(opp_active, "must_recharge", False))
+
+        mem.last_turn = turn
+        mem.last_snapshot = curr_snapshot
+
+        my_slp_sc = int(getattr(my_active, "status_counter", 0) or 0)
+        opp_slp_sc = int(getattr(opp_active, "status_counter", 0) or 0)
+        my_slp_turns = (
+            (my_slp_sc if my_slp_sc > 0 else mem.my_sleep_turns)
+            if my_status == "slp"
+            else 0
+        )
+        opp_slp_turns = (
+            (opp_slp_sc if opp_slp_sc > 0 else mem.opp_sleep_turns)
+            if opp_status == "slp"
+            else 0
+        )
+        my_tox_turns = (
+            (my_slp_sc if my_slp_sc > 0 else mem.my_toxic_turns)
+            if my_status == "tox"
+            else 0
+        )
+        opp_tox_turns = (
+            (opp_slp_sc if opp_slp_sc > 0 else mem.opp_toxic_turns)
+            if opp_status == "tox"
+            else 0
+        )
+
+        return (
+            min(my_slp_turns, 7) / 7.0,
+            min(opp_slp_turns, 7) / 7.0,
+            min(my_tox_turns, 6) / 6.0,
+            min(opp_tox_turns, 6) / 6.0,
+            bool(mem.opp_must_recharge),
+            min(mem.my_consecutive_switches, 6) / 6.0,
+            list(mem.history),
+        )
+
+
+_DEFAULT_HISTORY_TRACKER = BattleHistoryTracker()
+
+
+def cleanup_battle_history(battle_tag: str | None) -> None:
+    """Release tracked history state for a finished battle."""
+    _DEFAULT_HISTORY_TRACKER.cleanup(battle_tag)
 
 
 def compute_bench_multipliers(
@@ -192,37 +731,6 @@ def _move_priority(move: Move) -> int:
         return int((getattr(move, "entry", None) or {}).get("priority", 0))
 
 
-def est_max_hp(base_hp: int, level: int) -> float:
-    """Estimate Gen 1 max HP assuming max DVs (15) and standard Random Battle Stat Exp."""
-    return float(int(((base_hp + 15) * 2 + 63) * level / 100) + level + 10)
-
-
-def est_stat(base_stat: int, level: int) -> float:
-    """Estimate Gen 1 non-HP stat assuming max DVs (15) and standard Random Battle Stat Exp."""
-    return float(int(((base_stat + 15) * 2 + 63) * level / 100) + 5)
-
-
-def _extract_level(pokemon: Pokemon) -> int:
-    raw = getattr(pokemon, "level", None)
-    if raw:
-        val = int(raw)
-        if val > 0:
-            return val
-    return 80
-
-
-def _boost_multiplier(stage: int) -> float:
-    stage = max(-6, min(6, int(stage)))
-    return (2.0 + stage) / 2.0 if stage >= 0 else 2.0 / (2.0 - stage)
-
-
-def _effective_speed(active: ActivePokemonState) -> float:
-    spe_boost = _boost_multiplier(active.boosts.get("spe", 0))
-    status = (active.status or "").strip().upper()
-    par_mult = 0.25 if status == "PAR" else 1.0
-    return est_stat(active.base_speed, active.level) * spe_boost * par_mult
-
-
 def _extract_active_pokemon(
     pokemon: Pokemon,
     *,
@@ -274,83 +782,24 @@ def _estimate_move_damage(
     attacker_state: ActivePokemonState,
     defender_state: ActivePokemonState,
 ) -> float:
-    move_id = move.id.lower()
-    category_name = (
-        move.category.name.lower()
-        if isinstance(move.category, MoveCategory)
-        else str(move.category).lower()
+    return estimate_move_damage_core(
+        move,
+        attacker_poke,
+        defender_poke,
+        attacker_level=attacker_state.level,
+        attacker_base_atk=attacker_state.base_atk,
+        attacker_base_spa=attacker_state.base_spa,
+        attacker_boosts=attacker_state.boosts,
+        attacker_status=attacker_state.status,
+        defender_level=defender_state.level,
+        defender_base_hp=defender_state.base_hp,
+        defender_base_def=defender_state.base_def,
+        defender_base_spd=defender_state.base_spd,
+        defender_boosts=defender_state.boosts,
+        defender_hp_fraction=defender_state.hp_fraction,
+        defender_has_reflect=defender_state.has_reflect,
+        defender_has_light_screen=defender_state.has_light_screen,
     )
-    type_multiplier = (
-        float(defender_poke.damage_multiplier(move))
-        if move.type is not None
-        else 1.0
-    )
-    def_max_hp = max(est_max_hp(defender_state.base_hp, defender_state.level), 1.0)
-
-    if category_name == "status" or type_multiplier == 0.0:
-        return 0.0
-    if move_id in ("seismictoss", "nightshade"):
-        expected_damage = float(attacker_state.level) / def_max_hp
-    elif move_id == "sonicboom":
-        expected_damage = 20.0 / def_max_hp
-    elif move_id == "dragonrage":
-        expected_damage = 40.0 / def_max_hp
-    elif move_id == "superfang":
-        expected_damage = 0.5 * max(0.0, float(defender_state.hp_fraction))
-    elif move.base_power > 0:
-        is_high_crit = move_id in _HIGH_CRIT_MOVES
-        is_self_ko = move_id in {"explosion", "selfdestruct"} or bool(
-            getattr(move, "self_destruct", None)
-        )
-        is_stab = bool(
-            move.type is not None
-            and move.type in [t for t in attacker_poke.types if t is not None]
-        )
-        if category_name == "physical":
-            atk_eff = est_stat(
-                attacker_state.base_atk, attacker_state.level
-            ) * _boost_multiplier(attacker_state.boosts.get("atk", 0))
-            if (attacker_state.status or "").strip().upper() == "BRN":
-                atk_eff *= 0.5
-            def_base = est_stat(defender_state.base_def, defender_state.level)
-            if is_high_crit:
-                def_eff = def_base
-            else:
-                def_eff = def_base * _boost_multiplier(defender_state.boosts.get("def", 0))
-                if defender_state.has_reflect:
-                    def_eff *= 2.0
-            if is_self_ko:
-                def_eff = max(def_eff * 0.5, 1.0)
-        else:
-            atk_eff = est_stat(
-                attacker_state.base_spa, attacker_state.level
-            ) * _boost_multiplier(attacker_state.boosts.get("spa", 0))
-            def_base = est_stat(defender_state.base_spd, defender_state.level)
-            if is_high_crit:
-                def_eff = def_base
-            else:
-                def_eff = def_base * _boost_multiplier(defender_state.boosts.get("spd", 0))
-                if defender_state.has_light_screen:
-                    def_eff *= 2.0
-
-        lvl = float(attacker_state.level)
-        stab = 1.5 if is_stab else 1.0
-        crit_mult = 1.8 if is_high_crit else 1.0
-        raw_dmg = (
-            (
-                ((2.0 * lvl / 5.0 + 2.0) * float(move.base_power) * (atk_eff / max(def_eff, 1.0)))
-                / 50.0
-                + 2.0
-            )
-            * stab
-            * type_multiplier
-            * crit_mult
-        )
-        expected_damage = raw_dmg / def_max_hp
-    else:
-        expected_damage = 0.0
-
-    return min(1.0, max(0.0, float(expected_damage)))
 
 
 def _estimate_unrevealed_opp_stab_damage(
@@ -397,6 +846,13 @@ def _estimate_unrevealed_opp_stab_damage(
         if est > best:
             best = est
     return min(1.0, max(0.0, float(best)))
+
+
+def _effective_speed(active: ActivePokemonState) -> float:
+    spe_boost = _boost_multiplier(active.boosts.get("spe", 0))
+    status = (active.status or "").strip().upper()
+    par_mult = 0.25 if status == "PAR" else 1.0
+    return est_stat(active.base_speed, active.level) * spe_boost * par_mult
 
 
 def _extract_move_info(
@@ -488,7 +944,11 @@ def _extract_move_info(
     )
 
 
-def extract_battle_state(battle: AbstractBattle) -> BattleState:
+def extract_battle_state(
+    battle: AbstractBattle,
+    *,
+    tracker: BattleHistoryTracker | None = None,
+) -> BattleState:
     """Extrae un `BattleState` serializable a partir de un `AbstractBattle` de `poke-env`."""
     my_active = battle.active_pokemon
     if my_active is None:
@@ -509,6 +969,18 @@ def extract_battle_state(battle: AbstractBattle) -> BattleState:
         opponent_active,
         side_conditions=getattr(battle, "opponent_side_conditions", None),
     )
+
+    opp_moves = list((getattr(opponent_active, "moves", None) or {}).values())
+    opp_revealed_ids = {m.id for m in opp_moves if getattr(m, "id", None)}
+    opp_beliefs = compute_belief_features(
+        opponent_active.species,
+        opp_revealed_ids,
+        opp_pokemon=opponent_active,
+        my_active=my_active,
+        my_has_reflect=my_active_state.has_reflect,
+        my_has_light_screen=my_active_state.has_light_screen,
+    )
+    opp_active_state = opp_active_state.model_copy(update=opp_beliefs)
 
     my_moves = [
         _extract_move_info(
@@ -566,7 +1038,6 @@ def extract_battle_state(battle: AbstractBattle) -> BattleState:
             )
         )
 
-    opp_moves = list((getattr(opponent_active, "moves", None) or {}).values())
     opp_max_expected_damage = max(
         (
             _estimate_move_damage(
@@ -611,9 +1082,8 @@ def extract_battle_state(battle: AbstractBattle) -> BattleState:
     opponent_bench: list[OpponentBenchPokemonState] = []
     for opp_mon in ordered_opp_bench:
         opp_mon_types = [t for t in opp_mon.types if t is not None]
-        opp_mon_moves = [
-            m for m in (getattr(opp_mon, "moves", None) or {}).values() if m.base_power > 0
-        ]
+        opp_mon_all_moves = list((getattr(opp_mon, "moves", None) or {}).values())
+        opp_mon_moves = [m for m in opp_mon_all_moves if m.base_power > 0]
         off_candidates = [float(my_active.damage_multiplier(t)) for t in opp_mon_types]
         off_candidates.extend(float(my_active.damage_multiplier(m)) for m in opp_mon_moves)
         offensive_vs_my_active = max(off_candidates, default=1.0)
@@ -623,6 +1093,9 @@ def extract_battle_state(battle: AbstractBattle) -> BattleState:
         else:
             def_candidates = [float(opp_mon.damage_multiplier(t)) for t in my_valid_types]
         defensive_vs_my_active = max(def_candidates, default=1.0)
+
+        opp_mon_revealed = {m.id for m in opp_mon_all_moves if getattr(m, "id", None)}
+        opp_mon_beliefs = compute_bench_threat_beliefs(opp_mon.species, opp_mon_revealed)
 
         opp_base_stats = opp_mon.base_stats or {}
         opponent_bench.append(
@@ -637,6 +1110,7 @@ def extract_battle_state(battle: AbstractBattle) -> BattleState:
                 base_hp=int(opp_base_stats.get("hp", 80)),
                 offensive_vs_my_active=offensive_vs_my_active,
                 defensive_vs_my_active=defensive_vs_my_active,
+                **opp_mon_beliefs,
             )
         )
 
@@ -669,6 +1143,20 @@ def extract_battle_state(battle: AbstractBattle) -> BattleState:
     else:
         outspeeds = 0.5
 
+    active_tracker = tracker if tracker is not None else _DEFAULT_HISTORY_TRACKER
+    (
+        my_sleep_turns_norm,
+        opp_sleep_turns_norm,
+        my_toxic_counter_norm,
+        opp_toxic_counter_norm,
+        opp_must_recharge,
+        my_consecutive_switches_norm,
+        history,
+    ) = active_tracker.update(battle, my_active, opponent_active, force_switch)
+
+    if bool(getattr(battle, "finished", False)):
+        active_tracker.cleanup(getattr(battle, "battle_tag", None))
+
     return BattleState(
         turn=int(battle.turn),
         my_active=my_active_state,
@@ -686,4 +1174,11 @@ def extract_battle_state(battle: AbstractBattle) -> BattleState:
         opp_has_revealed_recovery=opp_has_revealed_recovery,
         opp_has_revealed_status=opp_has_revealed_status,
         opponent_bench=opponent_bench,
+        my_sleep_turns_norm=my_sleep_turns_norm,
+        opp_sleep_turns_norm=opp_sleep_turns_norm,
+        my_toxic_counter_norm=my_toxic_counter_norm,
+        opp_toxic_counter_norm=opp_toxic_counter_norm,
+        opp_must_recharge=opp_must_recharge,
+        my_consecutive_switches_norm=my_consecutive_switches_norm,
+        history=history,
     )

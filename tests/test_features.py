@@ -10,18 +10,29 @@ from poke_env.battle import Battle, Move, Pokemon, Status
 from poke_harness.core.features import (
     ACTIVE_FEATURE_DIM,
     ACTIVE_VOLATILE_DIM,
+    BENCH_FEAT_DIM,
     BENCH_FEATURE_DIM,
+    BENCH_SLOTS,
     BOOST_ORDER,
     CONTEXT_DIM,
     FEATURE_DIM,
     FEATURE_DIM_V2,
+    FEATURE_DIM_V3,
     GLOBAL_FEATURE_DIM,
+    HISTORY_FEAT_DIM,
+    HISTORY_SLOTS,
+    MOVE_FEAT_DIM,
     MOVE_FEATURE_DIM,
+    MOVE_SLOTS,
     MY_ACTIVE_MATCHUP_DIM,
     NUM_BENCH_SLOTS,
     NUM_MOVE_SLOTS,
     NUM_OPP_BENCH_SLOTS,
+    OPP_ACTIVE_BELIEF_DIM,
+    OPP_BENCH_BELIEF_DIM,
+    OPP_BENCH_FEAT_DIM,
     OPP_BENCH_FEATURE_DIM,
+    OPP_BENCH_SLOTS,
     OPP_THREAT_DIM,
     PRIV_DIM,
     PRIV_FEAT_DIM,
@@ -30,12 +41,14 @@ from poke_harness.core.features import (
     encode_battle_state,
     encode_battle_state_for_dim,
     encode_battle_state_v2,
+    encode_battle_state_v3,
     encode_privileged_opponent_team,
 )
 from poke_harness.core.state import (
     ActivePokemonState,
     BattleState,
     BenchPokemonState,
+    HistoryTurnState,
     MoveInfo,
     OpponentBenchPokemonState,
     extract_battle_state,
@@ -105,8 +118,17 @@ def _make_bench(
 
 class TestEncodeBattleState(unittest.TestCase):
     def test_dtype_and_shape(self) -> None:
-        self.assertEqual(FEATURE_DIM, 233)
+        self.assertEqual(FEATURE_DIM, 324)
+        self.assertEqual(FEATURE_DIM_V3, 233)
         self.assertEqual(FEATURE_DIM_V2, 156)
+        self.assertEqual(
+            CONTEXT_DIM
+            + MOVE_SLOTS * MOVE_FEAT_DIM
+            + BENCH_SLOTS * BENCH_FEAT_DIM
+            + OPP_BENCH_SLOTS * OPP_BENCH_FEAT_DIM
+            + HISTORY_SLOTS * HISTORY_FEAT_DIM,
+            FEATURE_DIM,
+        )
         state = BattleState(
             turn=1,
             my_active=_make_active(),
@@ -150,16 +172,19 @@ class TestEncodeBattleState(unittest.TestCase):
         moves_start = CONTEXT_DIM
         bench_start = moves_start + NUM_MOVE_SLOTS * MOVE_FEATURE_DIM
         opp_bench_start = bench_start + NUM_BENCH_SLOTS * BENCH_FEATURE_DIM
+        history_start = opp_bench_start + NUM_OPP_BENCH_SLOTS * OPP_BENCH_FEATURE_DIM
 
         # Move slots 1..3 must be exact zeros in sparse_state.
         padded_moves = sparse_vec[moves_start + MOVE_FEATURE_DIM : bench_start]
         self.assertTrue(np.all(padded_moves == 0.0))
 
-        # All 5 bench slots and 5 opp bench slots must be exact zeros in sparse_state.
+        # All 5 bench slots, 5 opp bench slots, and 4 history slots must be exact zeros in sparse_state.
         padded_bench = sparse_vec[bench_start:opp_bench_start]
         self.assertTrue(np.all(padded_bench == 0.0))
-        padded_opp_bench = sparse_vec[opp_bench_start:]
+        padded_opp_bench = sparse_vec[opp_bench_start:history_start]
         self.assertTrue(np.all(padded_opp_bench == 0.0))
+        padded_history = sparse_vec[history_start:]
+        self.assertTrue(np.all(padded_history == 0.0))
 
     def test_extreme_and_non_finite_values_stay_finite_and_in_unit_interval(self) -> None:
         nan_val = float("nan")
@@ -595,3 +620,105 @@ class TestEncodeBattleState(unittest.TestCase):
         s1_off = 1 * PRIV_FEAT_DIM
         self.assertEqual(float(priv[s1_off + 4]), 1.0)  # is_paralyzed
         self.assertAlmostEqual(float(priv[s1_off + 8]), 0.5, places=5)
+
+    def test_v4_temporal_belief_history_blocks_and_v3_dispatch(self) -> None:
+        opp_act = _make_active("gengar").model_copy(
+            update={
+                "prob_sleep": 0.9,
+                "prob_para": 0.25,
+                "prob_explosion": 0.85,
+                "prob_recovery": 0.1,
+                "prob_setup": 0.05,
+                "prob_freeze_ice": 0.0,
+                "expected_unrevealed_max_dmg": 0.62,
+            }
+        )
+        opp_bench_mon = OpponentBenchPokemonState(
+            species="chansey",
+            hp_fraction=0.9,
+            is_fainted=False,
+            prob_sleep=0.0,
+            prob_para=0.7,
+            prob_explosion=0.0,
+            prob_recovery=0.95,
+            prob_setup=0.1,
+            prob_freeze_ice=0.6,
+        )
+        h_t1 = HistoryTurnState(
+            exists=1.0,
+            my_was_switch=0.0,
+            my_used_status=1.0,
+            my_used_recovery=0.0,
+            my_dmg_dealt_frac=0.35,
+            opp_was_switch=1.0,
+            opp_used_status=0.0,
+            opp_used_recovery=0.0,
+            opp_dmg_dealt_frac=0.15,
+            my_fainted_event=0.0,
+            opp_fainted_event=0.0,
+            status_inflicted_event=1.0,
+        )
+        state = BattleState(
+            turn=14,
+            my_active=_make_active(),
+            my_moves=[_make_move()],
+            my_bench=[_make_bench()],
+            opponent_active=opp_act,
+            opponent_remaining_pokemon=5,
+            force_switch=False,
+            opponent_bench=[opp_bench_mon],
+            my_sleep_turns_norm=3.0 / 7.0,
+            opp_sleep_turns_norm=5.0 / 7.0,
+            my_toxic_counter_norm=2.0 / 6.0,
+            opp_toxic_counter_norm=4.0 / 6.0,
+            opp_must_recharge=True,
+            my_consecutive_switches_norm=1.0 / 6.0,
+            history=[h_t1],
+        )
+
+        v4 = encode_battle_state(state)
+        v4_disp = encode_battle_state_for_dim(state, FEATURE_DIM)
+        self.assertEqual(v4.shape, (324,))
+        self.assertTrue(np.array_equal(v4, v4_disp))
+        self.assertTrue(bool(np.all(np.isfinite(v4))))
+        self.assertTrue(bool(np.all((v4 >= 0.0) & (v4 <= 1.0))))
+
+        # Global temporal counters [8:14]
+        self.assertAlmostEqual(float(v4[8]), 3.0 / 7.0, places=6)
+        self.assertAlmostEqual(float(v4[9]), 5.0 / 7.0, places=6)
+        self.assertAlmostEqual(float(v4[10]), 2.0 / 6.0, places=6)
+        self.assertAlmostEqual(float(v4[11]), 4.0 / 6.0, places=6)
+        self.assertEqual(float(v4[12]), 1.0)
+        self.assertAlmostEqual(float(v4[13]), 1.0 / 6.0, places=6)
+
+        # Opp active beliefs [CONTEXT_DIM - 7 : CONTEXT_DIM]
+        belief_start = CONTEXT_DIM - OPP_ACTIVE_BELIEF_DIM
+        self.assertAlmostEqual(float(v4[belief_start + 0]), 0.9, places=6)
+        self.assertAlmostEqual(float(v4[belief_start + 2]), 0.85, places=6)
+        self.assertAlmostEqual(float(v4[belief_start + 6]), 0.62, places=6)
+
+        # Opp bench beliefs [10:16] of slot 0
+        opp_bench_start = (
+            CONTEXT_DIM
+            + MOVE_SLOTS * MOVE_FEAT_DIM
+            + BENCH_SLOTS * BENCH_FEAT_DIM
+        )
+        self.assertAlmostEqual(float(v4[opp_bench_start + 11]), 0.7, places=6)
+        self.assertAlmostEqual(float(v4[opp_bench_start + 13]), 0.95, places=6)
+        self.assertAlmostEqual(float(v4[opp_bench_start + 15]), 0.6, places=6)
+
+        # History slot 0 (t-1)
+        hist_start = opp_bench_start + OPP_BENCH_SLOTS * OPP_BENCH_FEAT_DIM
+        self.assertEqual(float(v4[hist_start + 0]), 1.0)
+        self.assertEqual(float(v4[hist_start + 2]), 1.0)
+        self.assertAlmostEqual(float(v4[hist_start + 4]), 0.35, places=6)
+        self.assertEqual(float(v4[hist_start + 5]), 1.0)
+        self.assertEqual(float(v4[hist_start + 11]), 1.0)
+        # Slots 1..3 zero-padded
+        self.assertTrue(np.all(v4[hist_start + HISTORY_FEAT_DIM :] == 0.0))
+
+        # v3 dispatcher still returns exact 233-dim vector
+        v3 = encode_battle_state_v3(state)
+        v3_disp = encode_battle_state_for_dim(state, FEATURE_DIM_V3)
+        self.assertEqual(v3.shape, (233,))
+        self.assertTrue(np.array_equal(v3, v3_disp))

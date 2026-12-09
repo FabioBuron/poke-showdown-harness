@@ -8,7 +8,9 @@ from poke_env.battle import Battle, Effect, Move, Pokemon, PokemonType, SideCond
 
 from poke_harness.core.actions import action_index_to_order, get_action_mask
 from poke_harness.core.state import (
+    BattleHistoryTracker,
     _extract_active_pokemon,
+    cleanup_battle_history,
     compute_bench_multipliers,
     est_max_hp,
     est_stat,
@@ -668,6 +670,201 @@ class TestExtractBattleState(unittest.TestCase):
         state = extract_battle_state(battle)
         self.assertGreater(state.opp_max_expected_damage, 0.25)
         self.assertTrue(state.opp_can_ko_me)
+
+
+class TestBattleHistoryTrackerAndV4State(unittest.TestCase):
+    def test_sleep_toxic_switch_reset_consecutive_switches_and_idempotency(self) -> None:
+        tracker = BattleHistoryTracker(max_battles=16)
+        snorlax = _make_gen1_pokemon(
+            "snorlax", move_ids=["bodyslam", "rest"], hp="100/100", active=True, status=Status.SLP
+        )
+        chansey = _make_gen1_pokemon(
+            "chansey", move_ids=["softboiled", "thunderwave"], hp="100/100", status=Status.TOX
+        )
+        opp_gengar = _make_gen1_pokemon(
+            "gengar", move_ids=["hypnosis", "thunderbolt"], hp="100/100", active=True, status=Status.SLP
+        )
+
+        battle = SimpleNamespace(
+            battle_tag="battle-hist-1",
+            turn=1,
+            active_pokemon=snorlax,
+            opponent_active_pokemon=opp_gengar,
+            available_moves=list(snorlax.moves.values()),
+            available_switches=[chansey],
+            team={"p1: Snorlax": snorlax, "p1: Chansey": chansey},
+            opponent_team={"p2: Gengar": opp_gengar},
+            force_switch=False,
+            finished=False,
+            max_team_size=6,
+        )
+
+        s1 = extract_battle_state(battle, tracker=tracker)
+        self.assertAlmostEqual(s1.my_sleep_turns_norm, 1.0 / 7.0, places=6)
+        self.assertAlmostEqual(s1.opp_sleep_turns_norm, 1.0 / 7.0, places=6)
+        self.assertEqual(s1.my_toxic_counter_norm, 0.0)
+        self.assertEqual(s1.my_consecutive_switches_norm, 0.0)
+        self.assertEqual(s1.history, [])
+        # Beliefs populated for opponent active Gengar
+        self.assertEqual(s1.opponent_active.prob_sleep, 1.0)
+
+        # Idempotent on same turn=1
+        s1_dup = extract_battle_state(battle, tracker=tracker)
+        self.assertAlmostEqual(s1_dup.my_sleep_turns_norm, 1.0 / 7.0, places=6)
+        self.assertEqual(s1_dup.history, [])
+
+        # Turn 2: both still sleeping; opp status_counter=3 preferred when > 0
+        battle.turn = 2
+        opp_gengar._status_counter = 3
+        s2 = extract_battle_state(battle, tracker=tracker)
+        self.assertAlmostEqual(s2.my_sleep_turns_norm, 2.0 / 7.0, places=6)
+        self.assertAlmostEqual(s2.opp_sleep_turns_norm, 3.0 / 7.0, places=6)
+        self.assertEqual(len(s2.history), 1)
+
+        # Turn 3: voluntary switch to Chansey (Status.TOX)
+        battle.turn = 3
+        snorlax._active = False
+        chansey._active = True
+        battle.active_pokemon = chansey
+        battle.available_moves = list(chansey.moves.values())
+        battle.available_switches = [snorlax]
+        s3 = extract_battle_state(battle, tracker=tracker)
+        self.assertEqual(s3.my_sleep_turns_norm, 0.0)
+        self.assertAlmostEqual(s3.my_toxic_counter_norm, 1.0 / 6.0, places=6)
+        self.assertAlmostEqual(s3.my_consecutive_switches_norm, 1.0 / 6.0, places=6)
+        self.assertEqual(s3.history[0].my_was_switch, 1.0)
+
+        # Turn 4: Chansey stays active with TOX -> toxic counter increments, consecutive switches resets
+        battle.turn = 4
+        s4 = extract_battle_state(battle, tracker=tracker)
+        self.assertAlmostEqual(s4.my_toxic_counter_norm, 2.0 / 6.0, places=6)
+        self.assertEqual(s4.my_consecutive_switches_norm, 0.0)
+
+        # Turn 5: switch to Snorlax, Turn 6: switch back to Chansey -> Gen 1 toxic counter resets!
+        battle.turn = 5
+        chansey._active = False
+        snorlax._active = True
+        battle.active_pokemon = snorlax
+        battle.available_moves = list(snorlax.moves.values())
+        battle.available_switches = [chansey]
+        s5 = extract_battle_state(battle, tracker=tracker)
+        self.assertAlmostEqual(s5.my_consecutive_switches_norm, 1.0 / 6.0, places=6)
+
+        battle.turn = 6
+        snorlax._active = False
+        chansey._active = True
+        battle.active_pokemon = chansey
+        battle.available_moves = list(chansey.moves.values())
+        battle.available_switches = [snorlax]
+        s6 = extract_battle_state(battle, tracker=tracker)
+        self.assertAlmostEqual(s6.my_toxic_counter_norm, 1.0 / 6.0, places=6)
+        self.assertAlmostEqual(s6.my_consecutive_switches_norm, 2.0 / 6.0, places=6)
+
+        # Sliding window retains at most 4 turns (t-1 .. t-4)
+        self.assertEqual(len(s6.history), 4)
+        # Idempotent call on turn 6 must not push a 5th or duplicate entry
+        s6_dup = extract_battle_state(battle, tracker=tracker)
+        self.assertEqual(s6_dup.history, s6.history)
+
+        # Finished battle triggers auto-cleanup
+        battle.finished = True
+        extract_battle_state(battle, tracker=tracker)
+        self.assertEqual(len(tracker), 0)
+
+    def test_hyperbeam_recharge_and_turn_events_history(self) -> None:
+        tracker = BattleHistoryTracker(max_battles=16)
+        chansey = _make_gen1_pokemon(
+            "chansey", move_ids=["softboiled", "thunderwave"], hp="100/100", active=True
+        )
+        tauros = _make_gen1_pokemon(
+            "tauros", move_ids=["hyperbeam", "bodyslam"], hp="100/100", active=True
+        )
+        snorlax_bench = _make_gen1_pokemon("snorlax", hp="100/100")
+
+        battle = SimpleNamespace(
+            battle_tag="battle-hb-1",
+            turn=1,
+            active_pokemon=chansey,
+            opponent_active_pokemon=tauros,
+            available_moves=list(chansey.moves.values()),
+            available_switches=[],
+            team={"p1: Chansey": chansey},
+            opponent_team={"p2: Tauros": tauros, "p2: Snorlax": snorlax_bench},
+            force_switch=False,
+            finished=False,
+            max_team_size=6,
+        )
+
+        s1 = extract_battle_state(battle, tracker=tracker)
+        self.assertFalse(s1.opp_must_recharge)
+        # Opponent bench Snorlax gets 6 bench beliefs
+        self.assertEqual(len(s1.opponent_bench), 1)
+        self.assertGreater(s1.opponent_bench[0].prob_para, 0.0)
+
+        # Turn 2: Tauros uses Hyper Beam without KOing Chansey (60% damage) and Chansey uses Thunder Wave
+        battle.turn = 2
+        chansey.set_hp("40/100")
+        tauros._moves["hyperbeam"]._is_last_used = True
+        tauros._moves["hyperbeam"]._current_pp -= 1
+        tauros._status = Status.PAR
+        chansey._moves["thunderwave"]._is_last_used = True
+        chansey._moves["thunderwave"]._current_pp -= 1
+
+        s2 = extract_battle_state(battle, tracker=tracker)
+        self.assertTrue(s2.opp_must_recharge)
+        h2 = s2.history[0]
+        self.assertEqual(h2.exists, 1.0)
+        self.assertEqual(h2.my_used_status, 1.0)
+        self.assertEqual(h2.status_inflicted_event, 1.0)
+        self.assertAlmostEqual(h2.opp_dmg_dealt_frac, 0.6, places=5)
+
+        # Turn 3: Tauros recharged (no PP drop on hyperbeam, no KO) & Chansey used Soft-Boiled
+        battle.turn = 3
+        chansey.set_hp("90/100")
+        chansey._moves["thunderwave"]._is_last_used = False
+        chansey._moves["softboiled"]._is_last_used = True
+        chansey._moves["softboiled"]._current_pp -= 1
+        s3 = extract_battle_state(battle, tracker=tracker)
+        self.assertFalse(s3.opp_must_recharge)
+        self.assertEqual(s3.history[0].my_used_recovery, 1.0)
+
+        # Turn 4: Tauros uses Hyper Beam AND KOs Chansey -> must NOT recharge
+        battle.turn = 4
+        chansey.set_hp("0/100")
+        chansey._status = Status.FNT
+        tauros._moves["hyperbeam"]._current_pp -= 1
+        s4 = extract_battle_state(battle, tracker=tracker)
+        self.assertFalse(s4.opp_must_recharge)
+        self.assertEqual(s4.history[0].my_fainted_event, 1.0)
+
+        # Explicit must_recharge attribute on opp_active is respected
+        tauros._must_recharge = True
+        battle.turn = 5
+        chansey_fresh = _make_gen1_pokemon("starmie", hp="100/100", active=True)
+        battle.active_pokemon = chansey_fresh
+        battle.team["p1: Starmie"] = chansey_fresh
+        s5 = extract_battle_state(battle, tracker=tracker)
+        self.assertTrue(s5.opp_must_recharge)
+
+        # LRU eviction check
+        small_tracker = BattleHistoryTracker(max_battles=2)
+        for idx in range(3):
+            b = SimpleNamespace(
+                battle_tag=f"lru-{idx}",
+                turn=1,
+                active_pokemon=chansey_fresh,
+                opponent_active_pokemon=tauros,
+                available_moves=[],
+                available_switches=[],
+                team={"p1: Starmie": chansey_fresh},
+                opponent_team={"p2: Tauros": tauros},
+                force_switch=False,
+                finished=False,
+                max_team_size=6,
+            )
+            extract_battle_state(b, tracker=small_tracker)
+        self.assertEqual(len(small_tracker), 2)
+        cleanup_battle_history("non-existent-tag")
 
 
 if __name__ == "__main__":

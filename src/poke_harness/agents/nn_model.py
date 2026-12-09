@@ -18,6 +18,8 @@ from poke_harness.core.features import (
     BENCH_SLOTS,
     CONTEXT_DIM,
     FEATURE_DIM,
+    HISTORY_FEAT_DIM,
+    HISTORY_SLOTS,
     MOVE_FEAT_DIM,
     MOVE_SLOTS,
     OPP_BENCH_FEAT_DIM,
@@ -181,10 +183,23 @@ class SlotActorCriticNet(_ActorCriticBase):
         bench_dim: int = BENCH_FEAT_DIM,
         opp_bench_slots: int = OPP_BENCH_SLOTS,
         opp_bench_dim: int = OPP_BENCH_FEAT_DIM,
+        history_slots: int | None = None,
+        history_dim: int | None = None,
     ) -> None:
         super().__init__()
         if hidden_dim <= 0:
             raise ValueError("hidden_dim must be positive")
+
+        resolved_history_slots = (
+            (HISTORY_SLOTS if (opp_bench_slots > 0 and opp_bench_dim == OPP_BENCH_FEAT_DIM) else 0)
+            if history_slots is None
+            else history_slots
+        )
+        resolved_history_dim = (
+            (HISTORY_FEAT_DIM if resolved_history_slots > 0 else 0)
+            if history_dim is None
+            else history_dim
+        )
 
         self.hidden_dim = hidden_dim
         self.context_dim = context_dim
@@ -194,11 +209,14 @@ class SlotActorCriticNet(_ActorCriticBase):
         self.bench_dim = bench_dim
         self.opp_bench_slots = opp_bench_slots
         self.opp_bench_dim = opp_bench_dim
+        self.history_slots = resolved_history_slots
+        self.history_dim = resolved_history_dim
         self.input_dim = (
             context_dim
             + move_slots * move_dim
             + bench_slots * bench_dim
             + opp_bench_slots * opp_bench_dim
+            + resolved_history_slots * resolved_history_dim
         )
         self.action_dim = move_slots + bench_slots
 
@@ -319,6 +337,8 @@ class EntityTransformerNet(_ActorCriticBase):
         bench_dim: int = BENCH_FEAT_DIM,
         opp_bench_slots: int = OPP_BENCH_SLOTS,
         opp_bench_dim: int = OPP_BENCH_FEAT_DIM,
+        history_slots: int = HISTORY_SLOTS,
+        history_dim: int = HISTORY_FEAT_DIM,
         use_privileged_critic: bool = False,
         priv_slots: int = PRIV_SLOTS,
         priv_dim: int = PRIV_FEAT_DIM,
@@ -335,6 +355,10 @@ class EntityTransformerNet(_ActorCriticBase):
         resolved_ffn_dim = 2 * d_model if ffn_dim is None else ffn_dim
         if resolved_ffn_dim <= 0:
             raise ValueError("ffn_dim must be positive")
+        if history_slots < 0:
+            raise ValueError("history_slots must be non-negative")
+        if history_slots > 0 and history_dim <= 0:
+            raise ValueError("history_dim must be positive when history_slots > 0")
         if priv_slots <= 0:
             raise ValueError("priv_slots must be positive")
         if priv_dim <= 0:
@@ -351,6 +375,8 @@ class EntityTransformerNet(_ActorCriticBase):
         self.bench_dim = bench_dim
         self.opp_bench_slots = opp_bench_slots
         self.opp_bench_dim = opp_bench_dim
+        self.history_slots = history_slots
+        self.history_dim = history_dim
         self.use_privileged_critic = use_privileged_critic
         self.priv_slots = priv_slots
         self.priv_dim = priv_dim
@@ -359,6 +385,7 @@ class EntityTransformerNet(_ActorCriticBase):
             + move_slots * move_dim
             + bench_slots * bench_dim
             + opp_bench_slots * opp_bench_dim
+            + history_slots * history_dim
         )
         self.action_dim = move_slots + bench_slots
 
@@ -387,13 +414,37 @@ class EntityTransformerNet(_ActorCriticBase):
             _zero_bias_linear(d_model, d_model),
         )
 
-        self.entity_type_emb = nn.Embedding(4, d_model)
-        entity_type_ids = (
-            [0]
-            + [1] * move_slots
-            + [2] * bench_slots
-            + [3] * opp_bench_slots
-        )
+        if history_slots > 0:
+            self.history_proj: nn.Module | None = nn.Sequential(
+                _zero_bias_linear(history_dim, d_model),
+                nn.LayerNorm(d_model),
+                nn.GELU(),
+            )
+            self.history_pos_emb: nn.Embedding | None = nn.Embedding(history_slots, d_model)
+            self.register_buffer(
+                "history_pos_ids",
+                torch.arange(history_slots, dtype=torch.long),
+                persistent=False,
+            )
+            self.entity_type_emb = nn.Embedding(5, d_model)
+            entity_type_ids = (
+                [0]
+                + [1] * move_slots
+                + [2] * bench_slots
+                + [3] * opp_bench_slots
+                + [4] * history_slots
+            )
+        else:
+            self.history_proj = None
+            self.history_pos_emb = None
+            self.entity_type_emb = nn.Embedding(4, d_model)
+            entity_type_ids = (
+                [0]
+                + [1] * move_slots
+                + [2] * bench_slots
+                + [3] * opp_bench_slots
+            )
+
         self.register_buffer(
             "entity_type_ids",
             torch.tensor(entity_type_ids, dtype=torch.long),
@@ -426,6 +477,8 @@ class EntityTransformerNet(_ActorCriticBase):
             nn.GELU(),
             _ortho_linear(d_model, 1, gain=0.01),
         )
+
+        base_critic_blocks = 5 if history_slots > 0 else 4
         if use_privileged_critic:
             self.priv_encoder: nn.Module | None = nn.Sequential(
                 _zero_bias_linear(priv_dim, d_model),
@@ -433,10 +486,10 @@ class EntityTransformerNet(_ActorCriticBase):
                 nn.GELU(),
                 _zero_bias_linear(d_model, d_model),
             )
-            critic_in_dim = 5 * d_model
+            critic_in_dim = (base_critic_blocks + 1) * d_model
         else:
             self.priv_encoder = None
-            critic_in_dim = 4 * d_model
+            critic_in_dim = base_critic_blocks * d_model
         self.critic_head = nn.Sequential(
             _zero_bias_linear(critic_in_dim, d_model),
             nn.GELU(),
@@ -456,6 +509,7 @@ class EntityTransformerNet(_ActorCriticBase):
         batch_size = x.shape[0]
         moves_end = self.context_dim + self.move_slots * self.move_dim
         bench_end = moves_end + self.bench_slots * self.bench_dim
+        opp_bench_end = bench_end + self.opp_bench_slots * self.opp_bench_dim
 
         ctx_in = x[:, : self.context_dim]
         moves_in = x[:, self.context_dim : moves_end].reshape(
@@ -464,7 +518,7 @@ class EntityTransformerNet(_ActorCriticBase):
         bench_in = x[:, moves_end:bench_end].reshape(
             batch_size, self.bench_slots, self.bench_dim
         )
-        opp_bench_in = x[:, bench_end:].reshape(
+        opp_bench_in = x[:, bench_end:opp_bench_end].reshape(
             batch_size, self.opp_bench_slots, self.opp_bench_dim
         )
 
@@ -473,30 +527,44 @@ class EntityTransformerNet(_ActorCriticBase):
         bench_tok = self.bench_proj(bench_in)
         opp_tok = self.opp_bench_proj(opp_bench_in)
 
-        tokens = torch.cat([ctx_tok, move_tok, bench_tok, opp_tok], dim=1)
-        tokens = tokens + self.entity_type_emb(self.entity_type_ids).unsqueeze(0)
-
         move_exists = moves_in[:, :, 0] > 0.5
         bench_exists = bench_in[:, :, 0] > 0.5
         opp_exists = opp_bench_in[:, :, 0] > 0.5
         ctx_pad = torch.zeros(
-            (batch_size, 1), dtype=torch.bool, device=tokens.device
+            (batch_size, 1), dtype=torch.bool, device=ctx_tok.device
         )
-        src_key_padding_mask = torch.cat(
-            [ctx_pad, ~move_exists, ~bench_exists, ~opp_exists],
-            dim=1,
-        )
+
+        if self.history_slots > 0:
+            assert self.history_proj is not None
+            assert self.history_pos_emb is not None
+            hist_in = x[:, opp_bench_end:].reshape(
+                batch_size, self.history_slots, self.history_dim
+            )
+            hist_tok = self.history_proj(hist_in) + self.history_pos_emb(
+                self.history_pos_ids
+            ).unsqueeze(0)
+            hist_exists = hist_in[:, :, 0] > 0.5
+            tokens = torch.cat([ctx_tok, move_tok, bench_tok, opp_tok, hist_tok], dim=1)
+            mask_parts = [ctx_pad, ~move_exists, ~bench_exists, ~opp_exists, ~hist_exists]
+        else:
+            hist_exists = None
+            tokens = torch.cat([ctx_tok, move_tok, bench_tok, opp_tok], dim=1)
+            mask_parts = [ctx_pad, ~move_exists, ~bench_exists, ~opp_exists]
+
+        tokens = tokens + self.entity_type_emb(self.entity_type_ids).unsqueeze(0)
+        src_key_padding_mask = torch.cat(mask_parts, dim=1)
 
         h = self.transformer(tokens, src_key_padding_mask=src_key_padding_mask)
 
         move_start = 1
         bench_start = move_start + self.move_slots
         opp_start = bench_start + self.bench_slots
+        hist_start = opp_start + self.opp_bench_slots
 
         ctx_out = h[:, 0]
         move_out = h[:, move_start:bench_start]
         bench_out = h[:, bench_start:opp_start]
-        opp_out = h[:, opp_start:]
+        opp_out = h[:, opp_start:hist_start]
 
         move_logits = self.move_actor_head(move_out).squeeze(-1)
         bench_logits = self.bench_actor_head(bench_out).squeeze(-1)
@@ -505,6 +573,13 @@ class EntityTransformerNet(_ActorCriticBase):
         move_pool = _masked_mean_pool(move_out, move_exists)
         bench_pool = _masked_mean_pool(bench_out, bench_exists)
         opp_pool = _masked_mean_pool(opp_out, opp_exists)
+        critic_parts = [ctx_out, move_pool, bench_pool, opp_pool]
+        if self.history_slots > 0:
+            assert hist_exists is not None
+            hist_out = h[:, hist_start:]
+            hist_pool = _masked_mean_pool(hist_out, hist_exists)
+            critic_parts.append(hist_pool)
+
         if self.use_privileged_critic:
             assert self.priv_encoder is not None
             if privileged_x is None:
@@ -517,9 +592,9 @@ class EntityTransformerNet(_ActorCriticBase):
                 priv_in = priv_tensor.reshape(batch_size, self.priv_slots, self.priv_dim)
                 priv_exists = priv_in[:, :, 0] > 0.5
                 priv_pool = _masked_mean_pool(self.priv_encoder(priv_in), priv_exists)
-            critic_in = torch.cat([ctx_out, move_pool, bench_pool, opp_pool, priv_pool], dim=-1)
-        else:
-            critic_in = torch.cat([ctx_out, move_pool, bench_pool, opp_pool], dim=-1)
+            critic_parts.append(priv_pool)
+
+        critic_in = torch.cat(critic_parts, dim=-1)
         value = self.critic_head(critic_in).squeeze(-1)
 
         if squeeze_output:
@@ -551,6 +626,8 @@ def save_checkpoint(path: str | Path, model: PolicyNet) -> None:
                 "bench_dim": model.bench_dim,
                 "opp_bench_slots": model.opp_bench_slots,
                 "opp_bench_dim": model.opp_bench_dim,
+                "history_slots": model.history_slots,
+                "history_dim": model.history_dim,
                 "use_privileged_critic": model.use_privileged_critic,
                 "priv_slots": model.priv_slots,
                 "priv_dim": model.priv_dim,
@@ -570,6 +647,8 @@ def save_checkpoint(path: str | Path, model: PolicyNet) -> None:
                 "bench_dim": model.bench_dim,
                 "opp_bench_slots": model.opp_bench_slots,
                 "opp_bench_dim": model.opp_bench_dim,
+                "history_slots": model.history_slots,
+                "history_dim": model.history_dim,
                 "cross_context": True,
             },
             "state_dict": cpu_state_dict,
@@ -608,6 +687,8 @@ def load_checkpoint(
             bench_dim=config["bench_dim"],
             opp_bench_slots=config.get("opp_bench_slots", OPP_BENCH_SLOTS),
             opp_bench_dim=config.get("opp_bench_dim", OPP_BENCH_FEAT_DIM),
+            history_slots=config.get("history_slots", 0),
+            history_dim=config.get("history_dim", 0),
             use_privileged_critic=config.get("use_privileged_critic", False),
             priv_slots=config.get("priv_slots", PRIV_SLOTS),
             priv_dim=config.get("priv_dim", PRIV_FEAT_DIM),
@@ -626,6 +707,8 @@ def load_checkpoint(
             bench_dim=config["bench_dim"],
             opp_bench_slots=config.get("opp_bench_slots", 0),
             opp_bench_dim=config.get("opp_bench_dim", 0),
+            history_slots=config.get("history_slots", 0),
+            history_dim=config.get("history_dim", 0),
         )
     elif arch == "mlp":
         model = ActorCriticNet(

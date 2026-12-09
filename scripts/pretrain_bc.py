@@ -34,7 +34,7 @@ from poke_harness.core.features import (
     encode_battle_state_for_dim,
     encode_privileged_opponent_team,
 )
-from poke_harness.core.state import BattleState, extract_battle_state
+from poke_harness.core.state import BattleState, cleanup_battle_history, extract_battle_state
 from poke_harness.training.ppo import resolve_device
 
 DEFAULT_BATTLE_FORMAT = "gen1randombattle"
@@ -298,6 +298,7 @@ class BCCollectorPlayer(SimpleHeuristicsPlayer):
                 for turn_step, (obs, priv_obs, mask, action_idx) in enumerate(steps)
             ]
             self.completed_episodes.append(episode)
+        cleanup_battle_history(getattr(battle, "battle_tag", None))
         super()._battle_finished_callback(battle)
 
 
@@ -390,6 +391,7 @@ class NNDistillCollectorPlayer(Player):
                 for turn_step, (obs, priv_obs, mask, t_probs) in enumerate(steps)
             ]
             self.completed_episodes.append(episode)
+        cleanup_battle_history(getattr(battle, "battle_tag", None))
         super()._battle_finished_callback(battle)
 
 

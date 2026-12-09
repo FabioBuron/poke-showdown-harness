@@ -17,7 +17,7 @@ from poke_env.player.battle_order import BattleOrder
 from poke_harness.agents.nn_model import PolicyNet
 from poke_harness.core.actions import action_index_to_order, get_action_mask
 from poke_harness.core.features import encode_battle_state_for_dim
-from poke_harness.core.state import extract_battle_state
+from poke_harness.core.state import cleanup_battle_history, extract_battle_state
 
 
 def clone_state_dict_cpu(
@@ -206,3 +206,9 @@ class SelfPlayPoolPlayer(Player):
                 obs_t, mask_t, deterministic=self.deterministic
             )
         return action_index_to_order(battle, int(action_t.item()))
+
+    def _battle_finished_callback(self, battle: AbstractBattle) -> None:
+        try:
+            super()._battle_finished_callback(battle)
+        finally:
+            cleanup_battle_history(getattr(battle, "battle_tag", None))

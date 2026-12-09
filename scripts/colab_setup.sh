@@ -4,6 +4,22 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
+SHOWDOWN_SHARDS="${SHOWDOWN_SHARDS:-4}"
+SHOWDOWN_BASE_PORT="${SHOWDOWN_BASE_PORT:-8001}"
+
+if ! [[ "$SHOWDOWN_SHARDS" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: SHOWDOWN_SHARDS must be a positive integer, got '$SHOWDOWN_SHARDS'." >&2
+  exit 1
+fi
+if ! [[ "$SHOWDOWN_BASE_PORT" =~ ^[1-9][0-9]*$ ]] || [[ "$SHOWDOWN_BASE_PORT" -gt 65535 ]]; then
+  echo "ERROR: SHOWDOWN_BASE_PORT must be a valid TCP port (1..65535), got '$SHOWDOWN_BASE_PORT'." >&2
+  exit 1
+fi
+if [[ $((SHOWDOWN_BASE_PORT + SHOWDOWN_SHARDS - 1)) -gt 65535 ]]; then
+  echo "ERROR: Shard port range exceeds 65535." >&2
+  exit 1
+fi
+
 echo "=== [colab_setup] Checking CUDA GPU via nvidia-smi ==="
 if ! command -v nvidia-smi >/dev/null 2>&1; then
   echo "ERROR: nvidia-smi not found. A CUDA GPU runtime is required." >&2
@@ -62,8 +78,9 @@ npm install --no-audit --no-fund
 if [[ ! -f config/config.js ]]; then
   cp config/config-example.js config/config.js
 fi
-node -e '
+SHOWDOWN_BASE_PORT="$SHOWDOWN_BASE_PORT" node -e '
 const fs = require("fs");
+const basePort = Number(process.env.SHOWDOWN_BASE_PORT || "8001");
 let cfg = fs.readFileSync("config/config.js", "utf8");
 if (/^\s*exports\.nothrottle\s*=/m.test(cfg)) {
   cfg = cfg.replace(/^\s*exports\.nothrottle\s*=.*$/m, "exports.nothrottle = true;");
@@ -71,50 +88,101 @@ if (/^\s*exports\.nothrottle\s*=/m.test(cfg)) {
   cfg += "\nexports.nothrottle = true;\n";
 }
 if (/^\s*exports\.port\s*=/m.test(cfg)) {
-  cfg = cfg.replace(/^\s*exports\.port\s*=.*$/m, "exports.port = 8001;");
+  cfg = cfg.replace(/^\s*exports\.port\s*=.*$/m, `exports.port = ${basePort};`);
 } else {
-  cfg += "\nexports.port = 8001;\n";
+  cfg += `\nexports.port = ${basePort};\n`;
 }
 fs.writeFileSync("config/config.js", cfg, "utf8");
 '
 
 is_port_listening() {
-  python3 -c '
+  local port="$1"
+  python3 - "$port" <<'PY'
 import socket, sys
+port = int(sys.argv[1])
 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 s.settimeout(1.0)
 try:
-    s.connect(("127.0.0.1", 8001))
+    s.connect(("127.0.0.1", port))
     sys.exit(0)
 except OSError:
     sys.exit(1)
 finally:
     s.close()
-'
+PY
 }
 
-if ! is_port_listening; then
-  echo "Launching Pokemon Showdown server on port 8001..."
-  nohup node pokemon-showdown start 8001 --no-security > /tmp/showdown.log 2>&1 &
-  READY=0
-  for _ in $(seq 1 60); do
-    if is_port_listening; then
-      READY=1
+PORTS=()
+LAUNCHED_PORTS=()
+LAUNCHED_PIDS=()
+
+for ((i = 0; i < SHOWDOWN_SHARDS; i++)); do
+  PORT=$((SHOWDOWN_BASE_PORT + i))
+  PORTS+=("$PORT")
+  LOG_FILE="/tmp/showdown_${PORT}.log"
+  PID_FILE="/tmp/showdown_${PORT}.pid"
+
+  if is_port_listening "$PORT"; then
+    echo "Pokemon Showdown shard already listening on 127.0.0.1:${PORT}."
+  else
+    echo "Launching Pokemon Showdown shard on port ${PORT} (log: ${LOG_FILE})..."
+    nohup node pokemon-showdown start "$PORT" --no-security > "$LOG_FILE" 2>&1 &
+    SHARD_PID=$!
+    echo "$SHARD_PID" > "$PID_FILE"
+    LAUNCHED_PORTS+=("$PORT")
+    LAUNCHED_PIDS+=("$SHARD_PID")
+  fi
+done
+
+if [[ "${#LAUNCHED_PORTS[@]}" -gt 0 ]]; then
+  MAX_WAIT=60
+  DEADLINE=$((SECONDS + MAX_WAIT))
+  while true; do
+    ALL_READY=1
+    for idx in "${!LAUNCHED_PORTS[@]}"; do
+      PORT="${LAUNCHED_PORTS[$idx]}"
+      PID="${LAUNCHED_PIDS[$idx]}"
+      LOG_FILE="/tmp/showdown_${PORT}.log"
+      if ! is_port_listening "$PORT"; then
+        ALL_READY=0
+        if ! kill -0 "$PID" 2>/dev/null; then
+          echo "ERROR: Pokemon Showdown shard on port ${PORT} (PID ${PID}) exited prematurely." >&2
+          tail -n 40 "$LOG_FILE" >&2 || true
+          exit 1
+        fi
+      fi
+    done
+    if [[ "$ALL_READY" -eq 1 ]]; then
       break
+    fi
+    if [[ "$SECONDS" -ge "$DEADLINE" ]]; then
+      echo "ERROR: Timed out after ${MAX_WAIT}s waiting for Showdown shards." >&2
+      for idx in "${!LAUNCHED_PORTS[@]}"; do
+        PORT="${LAUNCHED_PORTS[$idx]}"
+        LOG_FILE="/tmp/showdown_${PORT}.log"
+        if ! is_port_listening "$PORT"; then
+          echo "--- Shard port ${PORT} not listening; log tail (${LOG_FILE}) ---" >&2
+          tail -n 40 "$LOG_FILE" >&2 || true
+        fi
+      done
+      exit 1
     fi
     sleep 1
   done
-  if [[ "$READY" -ne 1 ]]; then
-    echo "ERROR: Pokemon Showdown did not start listening on 127.0.0.1:8001 within 60s." >&2
-    cat /tmp/showdown.log >&2 || true
+fi
+
+for PORT in "${PORTS[@]}"; do
+  if ! is_port_listening "$PORT"; then
+    echo "ERROR: Expected Showdown shard on 127.0.0.1:${PORT} is not listening." >&2
     exit 1
   fi
-else
-  echo "Pokemon Showdown already listening on 127.0.0.1:8001."
-fi
+done
 popd >/dev/null
+
+SHOWDOWN_PORTS="$(IFS=,; echo "${PORTS[*]}")"
 
 echo "=== [colab_setup] System Summary ==="
 echo "CPU cores (nproc): $(nproc)"
 free -h
-echo "Showdown ready on 127.0.0.1:8001."
+echo "Showdown shards (${SHOWDOWN_SHARDS}) ready on: ${SHOWDOWN_PORTS}"
+echo "--showdown-ports ${SHOWDOWN_PORTS}"
