@@ -18,9 +18,16 @@ Candidate must outperform current champion `models/nn_trans_medium_v2.pt` (1740.
   - Max Wall-Clock: `8h` (Start: `2026-12-10 00:16 CET`)
 
 ## Environment & Throughput Notes
-- *(Pending Phase 1 probe)*
+- **Colab Pro L4 Specs (`poke-l4-goal`)**: `NVIDIA L4` (`23.7 GB` VRAM / `23034 MiB`), `12` vCPUs, `52 GiB` RAM, burn rate `2.73 CU/hr`.
+- **Measured 400-ep Multi-Shard Probes** (`EntityTransformerNet` d128, `privileged_critic`, `selfplay_chunk=16`, `rollout_steps=4096`):
+  - Single-shard L4 baseline (v3 reference): `7.40 min / 1,000 eps` (`1.00×`)
+  - 4 shards pre-Bundle-1 (`max_concurrent=8`): `72.4s` -> **`3.02 min / 1,000 eps`** (`2.45×`)
+  - 6 shards + Bundle 1 (`max_concurrent=8`): `62.5s` -> **`2.60 min / 1,000 eps`** (`2.85×`)
+  - 8 shards + Bundle 1 (`max_concurrent=8`): `45.4s` -> **`1.89 min / 1,000 eps`** (`3.92×`)
+  - **8 shards + Bundle 1 (`max_concurrent=12`)**: `29.0s` -> **`1.21 min / 1,000 eps`** (**`6.12×`**)
 
 ## Experiment Log
 
 | ID | Hypothesis | Concrete Change | Est. CU | Throughput (min/1k eps) | vs `medium_v2` | vs `heuristic` | Decision |
 | --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| SPEED-01 | Multi-shard Showdown (8 ports) + `_clip01` Python clamping + `inference_mode()` + `lru_cache` beliefs + `max_concurrent=12` saturates 12 vCPUs with near-zero CUDA overhead | `parallel_rollout.py` + Bundle 1 + 8 shards (`8001–8008`) `c12` | 0.96 | 1.21 (`6.12×`) | n/a | n/a | KEEP |
