@@ -9,6 +9,7 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.nn as nn
 from poke_env.battle import AbstractBattle
 from poke_env.player import Player
 from poke_env.player.battle_order import BattleOrder
@@ -50,20 +51,51 @@ class SnapshotPool:
         self.latest_prob = latest_prob
         self.mode = mode
         self.pfsp_power = pfsp_power
-        self._anchor: tuple[str, dict[str, torch.Tensor]] | None = None
-        self._recent: deque[tuple[str, dict[str, torch.Tensor]]] = deque(
-            maxlen=max(0, max_size - 1)
-        )
+        self._pinned: list[tuple[str, dict[str, torch.Tensor] | nn.Module]] = []
+        self._dynamic: deque[tuple[str, dict[str, torch.Tensor] | nn.Module]] = deque()
         # Laplace-smoothed [wins, games] initialized to 2.0 / 4.0 (0.5 win rate).
         self._stats: dict[str, list[float]] = {}
 
-    def add(self, state_dict: dict[str, torch.Tensor], tag: str) -> None:
-        """Store an isolated CPU copy of ``state_dict`` under ``tag``."""
-        cloned = clone_state_dict_cpu(state_dict)
-        if self._anchor is None:
-            self._anchor = (tag, cloned)
-        elif self.max_size > 1:
-            self._recent.append((tag, cloned))
+    def add(
+        self,
+        state_dict: dict[str, torch.Tensor] | None = None,
+        tag: str = "",
+        *,
+        pinned: bool = False,
+        external_model: nn.Module | None = None,
+    ) -> None:
+        """Store an isolated CPU state_dict copy or frozen external model under ``tag``."""
+        if (state_dict is None) == (external_model is None):
+            raise ValueError("Provide exactly one of state_dict or external_model.")
+        if not tag or not tag.strip():
+            raise ValueError("tag must be a non-empty string.")
+
+        if not self._pinned and not self._dynamic:
+            # Backward-compatible anchor rule: first entry is always pinned.
+            pinned = True
+
+        payload: dict[str, torch.Tensor] | nn.Module
+        if state_dict is not None:
+            payload = clone_state_dict_cpu(state_dict)
+        else:
+            assert external_model is not None
+            external_model.eval()
+            for param in external_model.parameters():
+                param.requires_grad_(False)
+            payload = external_model
+
+        if pinned:
+            self._pinned.append((tag, payload))
+            dynamic_cap = max(0, self.max_size - len(self._pinned))
+            while len(self._dynamic) > dynamic_cap:
+                self._dynamic.popleft()
+        else:
+            dynamic_cap = max(0, self.max_size - len(self._pinned))
+            if dynamic_cap > 0:
+                self._dynamic.append((tag, payload))
+                while len(self._dynamic) > dynamic_cap:
+                    self._dynamic.popleft()
+
         self._stats.setdefault(tag, [2.0, 4.0])
 
     def record_chunk(self, tag: str, wins: int, games: int) -> None:
@@ -82,36 +114,35 @@ class SnapshotPool:
         return float(entry[0] / entry[1])
 
     def __len__(self) -> int:
-        if self._anchor is None:
-            return 0
-        return 1 + len(self._recent)
+        return len(self._pinned) + len(self._dynamic)
 
     @property
-    def entries(self) -> list[tuple[str, dict[str, torch.Tensor]]]:
-        """Return all pooled ``(tag, state_dict)`` entries with anchor at index 0."""
-        if self._anchor is None:
-            return []
-        return [self._anchor, *self._recent]
+    def entries(self) -> list[tuple[str, dict[str, torch.Tensor] | nn.Module]]:
+        """Return all pooled ``(tag, payload)`` entries (pinned first, then dynamic)."""
+        return [*self._pinned, *self._dynamic]
 
-    def sample(self, rng: random.Random) -> tuple[str, dict[str, torch.Tensor]]:
-        """Sample ``(tag, state_dict)`` from the pool, returning an isolated copy."""
+    def sample(
+        self, rng: random.Random
+    ) -> tuple[str, dict[str, torch.Tensor] | nn.Module]:
+        """Sample ``(tag, payload)`` from the pool, returning an isolated state_dict copy or model ref."""
         entries = self.entries
         if not entries:
             raise RuntimeError("Cannot sample from an empty SnapshotPool.")
         if len(entries) == 1:
-            tag, sd = entries[0]
-            return tag, clone_state_dict_cpu(sd)
-        if rng.random() < self.latest_prob:
-            tag, sd = entries[-1]
+            tag, payload = entries[0]
+        elif rng.random() < self.latest_prob:
+            tag, payload = entries[-1]
         elif self.mode == "pfsp":
             weights = [
                 (1.0 - self.get_win_rate(tag)) ** self.pfsp_power + 0.05
                 for tag, _ in entries
             ]
-            tag, sd = rng.choices(entries, weights=weights, k=1)[0]
+            tag, payload = rng.choices(entries, weights=weights, k=1)[0]
         else:
-            tag, sd = rng.choice(entries)
-        return tag, clone_state_dict_cpu(sd)
+            tag, payload = rng.choice(entries)
+        if isinstance(payload, dict):
+            return tag, clone_state_dict_cpu(payload)
+        return tag, payload
 
 
 class SelfPlayPoolPlayer(Player):
@@ -127,24 +158,39 @@ class SelfPlayPoolPlayer(Player):
     ) -> None:
         self.device = torch.device(device)
         self.deterministic = deterministic
-        self.model = copy.deepcopy(model).to(self.device)
-        self.model.eval()
-        for param in self.model.parameters():
+        self.internal_model: nn.Module = copy.deepcopy(model).to(self.device)
+        self.internal_model.eval()
+        for param in self.internal_model.parameters():
             param.requires_grad_(False)
+        self.active_model: nn.Module = self.internal_model
         super().__init__(**kwargs)
+
+    @property
+    def model(self) -> nn.Module:
+        """Return the currently active frozen model."""
+        return self.active_model
 
     def load_snapshot(self, state_dict: dict[str, torch.Tensor]) -> None:
         """Hot-swap weights from a pooled snapshot while keeping inference mode."""
-        self.model.load_state_dict(state_dict)
-        self.model.to(self.device)
-        self.model.eval()
-        for param in self.model.parameters():
+        self.internal_model.load_state_dict(state_dict)
+        self.internal_model.to(self.device)
+        self.internal_model.eval()
+        for param in self.internal_model.parameters():
             param.requires_grad_(False)
+        self.active_model = self.internal_model
+
+    def set_external_model(self, model: nn.Module) -> None:
+        """Switch active opponent to a frozen external model (e.g., different architecture)."""
+        model.to(self.device)
+        model.eval()
+        for param in model.parameters():
+            param.requires_grad_(False)
+        self.active_model = model
 
     def choose_move(self, battle: AbstractBattle) -> BattleOrder:
-        """Select a legal Showdown order using the currently loaded snapshot."""
+        """Select a legal Showdown order using the currently active snapshot/model."""
         state = extract_battle_state(battle)
-        obs = encode_battle_state_for_dim(state, self.model.feature_dim)
+        obs = encode_battle_state_for_dim(state, self.active_model.feature_dim)
         mask = np.asarray(get_action_mask(battle), dtype=bool)
         if not mask.any():
             return self.choose_random_move(battle)
@@ -156,7 +202,7 @@ class SelfPlayPoolPlayer(Player):
             mask_t = torch.as_tensor(
                 mask, dtype=torch.bool, device=self.device
             ).unsqueeze(0)
-            action_t, _, _ = self.model.act(
+            action_t, _, _ = self.active_model.act(
                 obs_t, mask_t, deterministic=self.deterministic
             )
         return action_index_to_order(battle, int(action_t.item()))

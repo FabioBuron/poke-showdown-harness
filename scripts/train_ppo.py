@@ -26,6 +26,7 @@ from poke_harness.agents.nn_model import (
     EntityTransformerNet,
     PolicyNet,
     SlotActorCriticNet,
+    atomic_backup_checkpoint,
     load_checkpoint,
     save_checkpoint,
 )
@@ -216,6 +217,7 @@ class PPOTrainingPlayer(Player):
         log_interval: int = 10,
         save_path: str | Path | None = None,
         save_every: int = 50,
+        backup_dir: str | Path | None = None,
         initial_lr: float | None = None,
         min_lr: float | None = None,
         selfplay_mode: bool = False,
@@ -230,6 +232,7 @@ class PPOTrainingPlayer(Player):
         self.log_interval = max(1, log_interval)
         self.save_path = Path(save_path) if save_path is not None else None
         self.save_every = save_every
+        self.backup_dir = backup_dir
         self.initial_lr = float(
             trainer.config.lr if initial_lr is None else initial_lr
         )
@@ -485,6 +488,7 @@ class PPOTrainingPlayer(Player):
         )
         if saved_milestone:
             save_checkpoint(self.save_path, self.trainer.model)
+            atomic_backup_checkpoint(self.save_path, self.backup_dir)
 
         is_save_step = self.save_every > 0 and self.episodes_finished % self.save_every == 0
         if (
@@ -691,7 +695,18 @@ async def run_training(args: argparse.Namespace) -> None:
             mode=args.pool_mode,
             pfsp_power=args.pfsp_power,
         )
-        pool.add(model.state_dict(), tag="ep0_init")
+        seen_seed_tags: dict[str, int] = {}
+        for seed_path in args.seed_pool:
+            seed_model = load_checkpoint(seed_path, device=device)
+            seed_model.eval()
+            for param in seed_model.parameters():
+                param.requires_grad_(False)
+            base_name = Path(seed_path).name
+            count = seen_seed_tags.get(base_name, 0) + 1
+            seen_seed_tags[base_name] = count
+            seed_tag = f"seed:{base_name}" if count == 1 else f"seed:{base_name}#{count}"
+            pool.add(tag=seed_tag, pinned=True, external_model=seed_model)
+        pool.add(model.state_dict(), tag="ep0_init", pinned=True)
         opponent = None
     else:
         trainer_account, opponent_account = build_unique_accounts()
@@ -714,6 +729,7 @@ async def run_training(args: argparse.Namespace) -> None:
         log_interval=log_interval,
         save_path=args.save_path,
         save_every=args.save_every,
+        backup_dir=args.backup_dir,
         initial_lr=args.lr,
         min_lr=args.min_lr,
         selfplay_mode=(args.opponent == "selfplay"),
@@ -739,8 +755,11 @@ async def run_training(args: argparse.Namespace) -> None:
                     chunk_kind = "anchor"
                     chunk_opponent: Player = heuristic_opponent
                 else:
-                    snap_tag, snap_sd = pool.sample(rng)
-                    pool_opponent.load_snapshot(snap_sd)
+                    snap_tag, snap_entry = pool.sample(rng)
+                    if isinstance(snap_entry, dict):
+                        pool_opponent.load_snapshot(snap_entry)
+                    else:
+                        pool_opponent.set_external_model(snap_entry)
                     chunk_kind = "pool"
                     chunk_opponent = pool_opponent
                 player.set_opponent(chunk_opponent, chunk_kind)
@@ -778,6 +797,7 @@ async def run_training(args: argparse.Namespace) -> None:
     except (KeyboardInterrupt, asyncio.CancelledError):
         player.flush()
         save_checkpoint(args.save_path, model)
+        atomic_backup_checkpoint(args.save_path, args.backup_dir)
         print(
             f"\nTraining interrupted at {player.episodes_finished}/{args.episodes} episodes. "
             f"Saved checkpoint to {args.save_path}.",
@@ -797,9 +817,10 @@ async def run_training(args: argparse.Namespace) -> None:
         )
 
     save_checkpoint(args.save_path, model)
+    atomic_backup_checkpoint(args.save_path, args.backup_dir)
     print(
-        f"Training complete: {player.n_won_battles}/{player.n_finished_battles} wins "
-        f"({(player.n_won_battles / max(1, player.n_finished_battles)) * 100:.1f}%). "
+        f"Training complete: {player.total_wins}/{player.episodes_finished} wins "
+        f"({(player.total_wins / max(1, player.episodes_finished)) * 100:.1f}%). "
         f"Saved checkpoint to {args.save_path}.",
         flush=True,
     )
@@ -993,6 +1014,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=float,
         default=2.0,
         help="Exponent for PFSP opponent weighting (default: 2.0).",
+    )
+    parser.add_argument(
+        "--seed-pool",
+        nargs="*",
+        default=[],
+        help="Checkpoint paths to load and pin permanently into the self-play pool.",
+    )
+    parser.add_argument(
+        "--backup-dir",
+        type=str,
+        default=None,
+        help="Optional directory for atomic checkpoint backups on periodic/final saves.",
     )
     args = parser.parse_args(argv)
     if args.episodes <= 0:

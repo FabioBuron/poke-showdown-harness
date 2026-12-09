@@ -988,6 +988,70 @@ class TrainPPOScriptTests(unittest.TestCase):
         after = list(model.priv_encoder.parameters())
         self.assertTrue(any(not torch.equal(b, a) for b, a in zip(before, after)))
 
+    def test_seed_pool_backup_dir_and_colab_artifacts_valid(self) -> None:
+        import importlib.util
+        import json
+        import subprocess
+        import sys
+        import tempfile
+
+        from poke_harness.agents.nn_model import atomic_backup_checkpoint
+
+        script_path = Path(__file__).resolve().parent.parent / "scripts" / "train_ppo.py"
+        spec = importlib.util.spec_from_file_location("train_ppo_cli_test", script_path)
+        assert spec is not None and spec.loader is not None
+        train_ppo = importlib.util.module_from_spec(spec)
+        sys.modules["train_ppo_cli_test"] = train_ppo
+        spec.loader.exec_module(train_ppo)
+
+        args = train_ppo.parse_args(
+            [
+                "--seed-pool",
+                "models/nn_trans_tiny.pt",
+                "models/nn_medium_sp2.pt",
+                "--backup-dir",
+                "/tmp/backups",
+            ]
+        )
+        self.assertEqual(
+            args.seed_pool,
+            ["models/nn_trans_tiny.pt", "models/nn_medium_sp2.pt"],
+        )
+        self.assertEqual(args.backup_dir, "/tmp/backups")
+        self.assertIsNone(atomic_backup_checkpoint("models/nn_trans_tiny.pt", None))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = Path(tmpdir)
+            src = tmp_root / "ckpt.pt"
+            src.write_bytes(b"checkpoint-bytes-123")
+            backup_dir = tmp_root / "nested" / "backups"
+            dst = atomic_backup_checkpoint(src, backup_dir)
+            assert dst is not None
+            self.assertEqual(dst, backup_dir / "ckpt.pt")
+            self.assertEqual(dst.read_bytes(), b"checkpoint-bytes-123")
+            leftover_tmp = [p for p in backup_dir.iterdir() if p.name.endswith(".tmp")]
+            self.assertEqual(leftover_tmp, [])
+
+        repo_root = Path(__file__).resolve().parent.parent
+        nb_path = repo_root / "notebooks" / "train_colab_gpu.ipynb"
+        nb_data = json.loads(nb_path.read_text(encoding="utf-8"))
+        self.assertEqual(nb_data["nbformat"], 4)
+        self.assertEqual(nb_data["nbformat_minor"], 5)
+        self.assertGreaterEqual(len(nb_data["cells"]), 3)
+
+        proc = subprocess.run(
+            [
+                "bash",
+                "-n",
+                str(repo_root / "scripts" / "colab_setup.sh"),
+                str(repo_root / "scripts" / "run_colab_pipeline.sh"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -29,5 +29,8 @@ data/*
 # Trained model checkpoints
 models/*.pt
 
+# Colab artifacts
+colab_artifacts/
+
 # OS
 .DS_Store

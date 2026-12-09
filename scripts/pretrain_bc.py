@@ -8,6 +8,7 @@ import os
 import random
 import time
 import uuid
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
@@ -23,6 +24,7 @@ from poke_harness.agents.nn_model import (
     EntityTransformerNet,
     PolicyNet,
     SlotActorCriticNet,
+    atomic_backup_checkpoint,
     load_checkpoint,
     save_checkpoint,
 )
@@ -32,7 +34,7 @@ from poke_harness.core.features import (
     encode_battle_state_for_dim,
     encode_privileged_opponent_team,
 )
-from poke_harness.core.state import extract_battle_state
+from poke_harness.core.state import BattleState, extract_battle_state
 from poke_harness.training.ppo import resolve_device
 
 DEFAULT_BATTLE_FORMAT = "gen1randombattle"
@@ -167,6 +169,82 @@ def compute_masked_kl_distill_loss(
     return ce_loss, kl_div, student_entropy
 
 
+def parse_teacher_spec(raw: str) -> tuple[str, list[str]]:
+    """Parse ``--teacher`` specification into ``('heuristic', [])`` or ``('nn', [paths...])``."""
+    spec = raw.strip()
+    if spec == "heuristic":
+        return ("heuristic", [])
+    parts = [part.strip() for part in spec.split(",")]
+    if not parts or any(not part for part in parts):
+        raise ValueError(
+            "--teacher must be 'heuristic' or comma-separated 'nn:<checkpoint_path>' entries."
+        )
+    paths: list[str] = []
+    for part in parts:
+        if not part.startswith("nn:") or len(part) <= 3:
+            raise ValueError(
+                "--teacher must be 'heuristic' or comma-separated 'nn:<checkpoint_path>' entries."
+            )
+        ckpt_path = part[3:].strip()
+        if not ckpt_path:
+            raise ValueError(
+                "--teacher must be 'heuristic' or comma-separated 'nn:<checkpoint_path>' entries."
+            )
+        paths.append(ckpt_path)
+    return ("nn", paths)
+
+
+def compute_ensemble_teacher_probs(
+    teachers: Sequence[PolicyNet],
+    state: BattleState,
+    mask: np.ndarray,
+    *,
+    distill_temp: float,
+    device: str | torch.device,
+) -> tuple[int, np.ndarray]:
+    """Compute ensemble-averaged legal action probabilities across heterogeneous NN teachers."""
+    if not teachers:
+        raise ValueError("teachers must not be empty.")
+    if distill_temp <= 0.0:
+        raise ValueError(f"distill_temp must be > 0.0, got {distill_temp}")
+    mask_arr = np.asarray(mask, dtype=bool)
+    if not mask_arr.any():
+        raise ValueError("Action mask must have at least one legal action.")
+
+    dev = torch.device(device)
+    mask_t = torch.as_tensor(mask_arr, dtype=torch.bool, device=dev).unsqueeze(0)
+    probs_list: list[torch.Tensor] = []
+
+    with torch.no_grad():
+        for teacher in teachers:
+            teacher.eval()
+            t_obs = encode_battle_state_for_dim(state, teacher.feature_dim)
+            t_obs_t = torch.as_tensor(t_obs, dtype=torch.float32, device=dev).unsqueeze(0)
+            t_logits, _ = teacher(t_obs_t)
+            masked_logits = t_logits.masked_fill(~mask_t, -1e9)
+            probs_k = F.softmax(masked_logits / float(distill_temp), dim=-1)
+            probs_k = torch.where(mask_t, probs_k, torch.zeros_like(probs_k))
+            probs_list.append(probs_k)
+
+        ensemble_probs = torch.stack(probs_list, dim=0).mean(dim=0)
+        ensemble_probs = torch.where(
+            mask_t, ensemble_probs, torch.zeros_like(ensemble_probs)
+        )
+        legal_sum = ensemble_probs.sum(dim=-1, keepdim=True)
+        ensemble_probs = torch.where(
+            legal_sum > 0.0,
+            ensemble_probs / legal_sum.clamp(min=1e-12),
+            torch.zeros_like(ensemble_probs),
+        )
+        action_idx = int(
+            ensemble_probs.masked_fill(~mask_t, -1.0).argmax(dim=-1).item()
+        )
+        probs_np = (
+            ensemble_probs.squeeze(0).detach().cpu().numpy().astype(np.float32)
+        )
+    return action_idx, probs_np
+
+
 class BCCollectorPlayer(SimpleHeuristicsPlayer):
     """SimpleHeuristicsPlayer that records legal decision trajectories per battle."""
 
@@ -224,18 +302,30 @@ class BCCollectorPlayer(SimpleHeuristicsPlayer):
 
 
 class NNDistillCollectorPlayer(Player):
-    """Frozen NN teacher player that records soft policy distributions for KL distillation."""
+    """Frozen NN teacher (single or ensemble) player recording soft distributions for KL distillation."""
 
     def __init__(
         self,
-        teacher: PolicyNet,
+        teacher: PolicyNet | Sequence[PolicyNet] | None = None,
         *,
+        teachers: PolicyNet | Sequence[PolicyNet] | None = None,
         distill_temp: float = 1.15,
         gamma: float = 0.99,
         device: str = "cpu",
         **kwargs: Any,
     ) -> None:
-        self.teacher = teacher
+        raw_teachers = teachers if teachers is not None else teacher
+        if raw_teachers is None:
+            raise ValueError("Provide teacher or teachers.")
+        if isinstance(raw_teachers, Sequence) and not isinstance(
+            raw_teachers, (str, bytes)
+        ):
+            self.teachers: list[PolicyNet] = list(raw_teachers)
+        else:
+            self.teachers = [raw_teachers]
+        if not self.teachers:
+            raise ValueError("teachers must not be empty.")
+        self.teacher: PolicyNet = self.teachers[0]
         self.distill_temp = float(distill_temp)
         self.gamma = float(gamma)
         self.device = torch.device(device)
@@ -258,20 +348,13 @@ class NNDistillCollectorPlayer(Player):
             return self.choose_random_move(battle)
 
         state = extract_battle_state(battle)
-        t_obs = encode_battle_state_for_dim(state, self.teacher.feature_dim)
-        with torch.no_grad():
-            t_obs_t = torch.as_tensor(
-                t_obs, dtype=torch.float32, device=self.device
-            ).unsqueeze(0)
-            t_mask_t = torch.as_tensor(
-                mask, dtype=torch.bool, device=self.device
-            ).unsqueeze(0)
-            t_logits, _ = self.teacher(t_obs_t)
-            masked_t_logits = t_logits.masked_fill(~t_mask_t, -1e9)
-            action_idx = int(masked_t_logits.argmax(dim=-1).item())
-            t_probs_t = F.softmax(masked_t_logits / self.distill_temp, dim=-1)
-            t_probs_t = torch.where(t_mask_t, t_probs_t, torch.zeros_like(t_probs_t))
-            t_probs = t_probs_t.squeeze(0).detach().cpu().numpy().astype(np.float32)
+        action_idx, t_probs = compute_ensemble_teacher_probs(
+            self.teachers,
+            state,
+            mask,
+            distill_temp=self.distill_temp,
+            device=self.device,
+        )
 
         if (
             battle.active_pokemon is not None
@@ -361,12 +444,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--val-split", type=float, default=0.1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--save-path", type=str, default="models/nn_slot_v2_bc.pt")
+    parser.add_argument(
+        "--backup-dir",
+        type=str,
+        default=None,
+        help="Optional directory for atomic checkpoint backups on each best save.",
+    )
     parser.add_argument("--port", type=int, default=default_port)
     parser.add_argument(
         "--teacher",
         type=str,
         default="heuristic",
-        help="Teacher source: 'heuristic' or 'nn:<checkpoint_path>' (default: 'heuristic').",
+        help=(
+            "Teacher source: 'heuristic' or comma-separated "
+            "'nn:<checkpoint_path>,...' (default: 'heuristic')."
+        ),
     )
     parser.add_argument(
         "--distill-temp",
@@ -394,10 +486,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Training device ('auto', 'cpu', or 'cuda', default: 'auto').",
     )
     args = parser.parse_args(argv)
-    if args.teacher != "heuristic" and not (
-        args.teacher.startswith("nn:") and len(args.teacher) > 3
-    ):
-        parser.error("--teacher must be 'heuristic' or 'nn:<checkpoint_path>'.")
+    try:
+        parse_teacher_spec(args.teacher)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.distill_temp <= 0.0:
         parser.error("--distill-temp must be > 0.0.")
     if not (0.0 <= args.heuristic_mix <= 1.0):
@@ -414,7 +506,8 @@ async def _collect_episodes(
         websocket_url=f"ws://localhost:{args.port}/showdown/websocket",
         authentication_url=LocalhostServerConfiguration.authentication_url,
     )
-    if args.teacher == "heuristic":
+    teacher_kind, teacher_paths = parse_teacher_spec(args.teacher)
+    if teacher_kind == "heuristic":
         acc1 = AccountConfiguration(f"bc1_{uuid.uuid4().hex[:8]}", None)
         acc2 = AccountConfiguration(f"bc2_{uuid.uuid4().hex[:8]}", None)
 
@@ -437,11 +530,13 @@ async def _collect_episodes(
         await player1.battle_against(player2, n_battles=args.episodes)
         return player1.completed_episodes + player2.completed_episodes
 
-    ckpt_path = args.teacher[3:]
-    teacher_model = load_checkpoint(ckpt_path, device=device)
-    teacher_model.eval()
-    for param in teacher_model.parameters():
-        param.requires_grad_(False)
+    teacher_models: list[PolicyNet] = []
+    for ckpt_path in teacher_paths:
+        teacher_model = load_checkpoint(ckpt_path, device=device)
+        teacher_model.eval()
+        for param in teacher_model.parameters():
+            param.requires_grad_(False)
+        teacher_models.append(teacher_model)
 
     n_heur = int(round(args.episodes * args.heuristic_mix))
     n_self = args.episodes - n_heur
@@ -451,7 +546,7 @@ async def _collect_episodes(
         acc_t = AccountConfiguration(f"dtH_{uuid.uuid4().hex[:8]}", None)
         acc_h = AccountConfiguration(f"dhO_{uuid.uuid4().hex[:8]}", None)
         heur_teacher = NNDistillCollectorPlayer(
-            teacher=teacher_model,
+            teachers=teacher_models,
             distill_temp=args.distill_temp,
             gamma=args.gamma,
             device=device,
@@ -474,7 +569,7 @@ async def _collect_episodes(
         acc_s1 = AccountConfiguration(f"dt1_{uuid.uuid4().hex[:8]}", None)
         acc_s2 = AccountConfiguration(f"dt2_{uuid.uuid4().hex[:8]}", None)
         self_p1 = NNDistillCollectorPlayer(
-            teacher=teacher_model,
+            teachers=teacher_models,
             distill_temp=args.distill_temp,
             gamma=args.gamma,
             device=device,
@@ -484,7 +579,7 @@ async def _collect_episodes(
             max_concurrent_battles=args.max_concurrent,
         )
         self_p2 = NNDistillCollectorPlayer(
-            teacher=teacher_model,
+            teachers=teacher_models,
             distill_temp=args.distill_temp,
             gamma=args.gamma,
             device=device,
@@ -682,6 +777,7 @@ def main(argv: list[str] | None = None) -> None:
         if args.epochs == 1 or val_metrics["val_loss"] < best_val_loss:
             best_val_loss = val_metrics["val_loss"]
             save_checkpoint(args.save_path, model)
+            atomic_backup_checkpoint(args.save_path, args.backup_dir)
             improved = " [saved]"
 
         kl_str = f"val_kl={val_metrics['val_kl']:.4f} | " if is_distill else ""

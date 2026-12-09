@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import math
+import os
+import shutil
+import uuid
 from pathlib import Path
 
 import torch
@@ -636,3 +639,25 @@ def load_checkpoint(
     model.to(device)
     model.eval()
     return model
+
+
+def atomic_backup_checkpoint(
+    src_path: str | Path,
+    backup_dir: str | Path | None,
+) -> Path | None:
+    """Atomically copy ``src_path`` into ``backup_dir`` via a temp file + os.replace."""
+    if backup_dir is None:
+        return None
+    src = Path(src_path)
+    dst_dir = Path(backup_dir)
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    dst = dst_dir / src.name
+    tmp = dst_dir / f".{src.name}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    except BaseException:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+        raise
+    return dst

@@ -193,6 +193,100 @@ class PretrainBCTests(unittest.TestCase):
         self.assertTrue(torch.isfinite(logits.grad).all())
         self.assertTrue(torch.equal(logits.grad[~masks], torch.zeros_like(logits.grad[~masks])))
 
+    def test_parse_teacher_spec_and_heterogeneous_ensemble_probs(self) -> None:
+        import numpy as np
+
+        from poke_harness.agents.nn_model import EntityTransformerNet, SlotActorCriticNet
+        from poke_harness.core.features import (
+            BENCH_FEAT_DIM_V2,
+            CONTEXT_DIM_V2,
+            MOVE_FEAT_DIM_V2,
+        )
+        from poke_harness.core.state import (
+            ActivePokemonState,
+            BattleState,
+            BenchPokemonState,
+            OpponentBenchPokemonState,
+        )
+
+        self.assertEqual(
+            self.pretrain_bc.parse_teacher_spec("heuristic"),
+            ("heuristic", []),
+        )
+        self.assertEqual(
+            self.pretrain_bc.parse_teacher_spec(
+                "nn:models/a.pt , nn:models/b.pt"
+            ),
+            ("nn", ["models/a.pt", "models/b.pt"]),
+        )
+        for bad in ("", "nn:", "nn:models/a.pt,bad", "nn:models/a.pt,"):
+            with self.assertRaises(ValueError):
+                self.pretrain_bc.parse_teacher_spec(bad)
+
+        t_156 = SlotActorCriticNet(
+            hidden_dim=16,
+            context_dim=CONTEXT_DIM_V2,
+            move_dim=MOVE_FEAT_DIM_V2,
+            bench_dim=BENCH_FEAT_DIM_V2,
+            opp_bench_slots=0,
+            opp_bench_dim=0,
+        )
+        t_233 = EntityTransformerNet(d_model=16, n_heads=2, n_layers=1)
+
+        state = BattleState(
+            turn=3,
+            my_active=ActivePokemonState(
+                species="pikachu",
+                hp_fraction=0.75,
+                types=["Electric"],
+                status=None,
+                boosts={},
+                base_speed=90,
+            ),
+            opponent_active=ActivePokemonState(
+                species="gyarados",
+                hp_fraction=0.5,
+                types=["Water", "Flying"],
+                status=None,
+                boosts={},
+                base_speed=81,
+            ),
+            my_moves=[],
+            my_bench=[
+                BenchPokemonState(
+                    species="snorlax",
+                    hp_fraction=1.0,
+                    types=["Normal"],
+                    status=None,
+                    fainted=False,
+                    offensive_multiplier=1.0,
+                    defensive_multiplier=1.0,
+                    can_switch=True,
+                ),
+            ],
+            opponent_remaining_pokemon=6,
+            opponent_bench=[
+                OpponentBenchPokemonState(
+                    species="alakazam",
+                    hp_fraction=0.8,
+                    is_fainted=False,
+                ),
+            ],
+            force_switch=False,
+        )
+        mask = np.array([True, True, False, False, True, False, False, False, False], dtype=bool)
+        action_idx, probs = self.pretrain_bc.compute_ensemble_teacher_probs(
+            [t_156, t_233],
+            state,
+            mask,
+            distill_temp=1.1,
+            device="cpu",
+        )
+        self.assertTrue(mask[action_idx])
+        self.assertEqual(probs.shape, (9,))
+        self.assertAlmostEqual(float(probs[mask].sum()), 1.0, places=5)
+        self.assertTrue(np.all(probs[~mask] == 0.0))
+
 
 if __name__ == "__main__":
     unittest.main()
