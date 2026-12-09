@@ -712,6 +712,44 @@ class PPOTrainerTests(unittest.TestCase):
             self.assertIsNone(a.grad)
             self.assertTrue(torch.equal(b, a.detach()))
 
+    def test_aux_mask_excludes_forced_switch_transitions(self) -> None:
+        from poke_harness.core.features import HISTORY_FEAT_DIM, HISTORY_SLOTS
+
+        hist0_start = FEATURE_DIM - HISTORY_SLOTS * HISTORY_FEAT_DIM
+        buf = RolloutBuffer()
+        mask = np.array([True, True] + [False] * 7, dtype=bool)
+        # 4-step trajectory:
+        # t=0 (normal) -> t=1 (forced switch, obs[0]=1.0) -> t=2 (normal) -> t=3 (normal, done=True)
+        # Transition 0->1 is masked (next is force_switch), 1->2 is masked (curr is force_switch),
+        # only transition 2->3 is valid (total valid == 1).
+        for t in range(4):
+            obs = np.zeros(FEATURE_DIM, dtype=np.float32)
+            obs[0] = 1.0 if t == 1 else 0.0
+            if t > 0:
+                obs[hist0_start + 0] = 1.0
+                obs[hist0_start + 5] = 1.0
+                obs[hist0_start + 8] = 0.4
+            done = t == 3
+            buf.add(obs, mask, 0, -0.5, 0.0, 0.0, done)
+
+        buf.compute_returns_and_advantages(0.0, 0.99, 0.95)
+        batch = next(buf.iter_minibatches(batch_size=4))
+        assert batch.aux_mask is not None
+        self.assertEqual(int(batch.aux_mask.sum().item()), 1)
+
+        # If t=2 is also done=True with t=1 forced switch (0->1 and 1->2), zero valid aux targets remain.
+        buf_all_masked = RolloutBuffer()
+        for t in range(3):
+            obs = np.zeros(FEATURE_DIM, dtype=np.float32)
+            obs[0] = 1.0 if t == 1 else 0.0
+            if t > 0:
+                obs[hist0_start + 0] = 1.0
+            buf_all_masked.add(obs, mask, 0, -0.5, 0.0, 0.0, t == 2)
+        buf_all_masked.compute_returns_and_advantages(0.0, 0.99, 0.95)
+        batch_zero = next(buf_all_masked.iter_minibatches(batch_size=3))
+        assert batch_zero.aux_mask is not None
+        self.assertEqual(int(batch_zero.aux_mask.sum().item()), 0)
+
 
 def _load_train_ppo_module():
     script_path = Path(__file__).resolve().parent.parent / "scripts" / "train_ppo.py"

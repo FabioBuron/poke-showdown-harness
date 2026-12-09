@@ -297,8 +297,15 @@ class RolloutBuffer:
             if n > 1:
                 dones_arr = np.asarray(self._dones, dtype=bool)
                 same_ep = ~dones_arr[:-1]
+                curr_not_force_switch = obs_arr[:-1, 0] < 0.5
+                next_not_force_switch = obs_arr[1:, 0] < 0.5
                 next_hist_exists = obs_arr[1:, hist0_start] > 0.5
-                valid = same_ep & next_hist_exists
+                valid = (
+                    same_ep
+                    & curr_not_force_switch
+                    & next_not_force_switch
+                    & next_hist_exists
+                )
                 aux_mask_arr[:-1] = valid
                 aux_targets_arr[:-1, 0] = np.where(
                     valid, np.clip(obs_arr[1:, hist0_start + 5], 0.0, 1.0), 0.0
