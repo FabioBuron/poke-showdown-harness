@@ -92,8 +92,16 @@ if (/^\s*exports\.port\s*=/m.test(cfg)) {
 } else {
   cfg += `\nexports.port = ${basePort};\n`;
 }
+if (/^\s*exports\.repl\s*=/m.test(cfg)) {
+  cfg = cfg.replace(/^\s*exports\.repl\s*=.*$/m, "exports.repl = false;");
+} else {
+  cfg += "\nexports.repl = false;\n";
+}
 fs.writeFileSync("config/config.js", cfg, "utf8");
 '
+
+echo "=== [colab_setup] Building Pokemon Showdown once before launching shards ==="
+node build
 
 is_port_listening() {
   local port="$1"
@@ -126,7 +134,7 @@ for ((i = 0; i < SHOWDOWN_SHARDS; i++)); do
     echo "Pokemon Showdown shard already listening on 127.0.0.1:${PORT}."
   else
     echo "Launching Pokemon Showdown shard on port ${PORT} (log: ${LOG_FILE})..."
-    nohup node pokemon-showdown start "$PORT" --no-security > "$LOG_FILE" 2>&1 &
+    nohup node pokemon-showdown start --skip-build "$PORT" --no-security > "$LOG_FILE" 2>&1 &
     SHARD_PID=$!
     echo "$SHARD_PID" > "$PID_FILE"
     LAUNCHED_PORTS+=("$PORT")
