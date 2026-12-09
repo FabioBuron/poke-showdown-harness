@@ -136,7 +136,13 @@ class TestParallelRollout(unittest.TestCase):
 
     def test_extract_and_build_model_spec_roundtrip(self) -> None:
         model = EntityTransformerNet(
-            d_model=32, n_heads=4, n_layers=1, use_privileged_critic=True
+            d_model=32,
+            n_heads=4,
+            n_layers=1,
+            use_privileged_critic=True,
+            use_attn_pool=True,
+            use_swiglu=True,
+            use_aux_heads=True,
         )
         spec = extract_model_spec(model)
         rebuilt = build_model_from_spec(spec, device="cpu")
@@ -145,6 +151,9 @@ class TestParallelRollout(unittest.TestCase):
         self.assertEqual(rebuilt.feature_dim, FEATURE_DIM)
         self.assertEqual(rebuilt.history_slots, 4)
         self.assertTrue(rebuilt.use_privileged_critic)
+        self.assertTrue(rebuilt.use_attn_pool)
+        self.assertTrue(rebuilt.use_swiglu)
+        self.assertTrue(rebuilt.use_aux_heads)
 
     def test_spawn_multi_worker_coordinator_selfplay_ppo_and_sync(self) -> None:
         torch.manual_seed(7)

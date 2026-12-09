@@ -14,7 +14,7 @@ from poke_env.battle import AbstractBattle
 from poke_env.player import Player
 from poke_env.player.battle_order import BattleOrder
 
-from poke_harness.agents.nn_model import PolicyNet
+from poke_harness.agents.nn_model import EnsemblePolicyNet, PolicyNet
 from poke_harness.core.actions import action_index_to_order, get_action_mask
 from poke_harness.core.features import encode_battle_state_for_dim
 from poke_harness.core.state import cleanup_battle_history, extract_battle_state
@@ -190,11 +190,23 @@ class SelfPlayPoolPlayer(Player):
     def choose_move(self, battle: AbstractBattle) -> BattleOrder:
         """Select a legal Showdown order using the currently active snapshot/model."""
         state = extract_battle_state(battle)
-        obs = encode_battle_state_for_dim(state, self.active_model.feature_dim)
         mask = np.asarray(get_action_mask(battle), dtype=bool)
         if not mask.any():
             return self.choose_random_move(battle)
 
+        if isinstance(self.active_model, EnsemblePolicyNet):
+            mask_t = torch.as_tensor(mask, dtype=torch.bool, device=self.device)
+            with torch.inference_mode():
+                probs = self.active_model.select_probs_from_state(state, mask_t)
+                if self.deterministic:
+                    action_idx = int(
+                        probs.masked_fill(~mask_t, -1.0).argmax(dim=-1).item()
+                    )
+                else:
+                    action_idx = int(torch.distributions.Categorical(probs=probs).sample().item())
+            return action_index_to_order(battle, action_idx)
+
+        obs = encode_battle_state_for_dim(state, self.active_model.feature_dim)
         with torch.inference_mode():
             obs_t = torch.as_tensor(
                 obs, dtype=torch.float32, device=self.device

@@ -487,6 +487,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Enable asymmetric privileged Critic on EntityTransformerNet student.",
     )
     parser.add_argument(
+        "--attn-pool",
+        action="store_true",
+        default=False,
+        help="Enable masked attention pooling on EntityTransformerNet student.",
+    )
+    parser.add_argument(
+        "--swiglu",
+        action="store_true",
+        default=False,
+        help="Enable SwiGLU Transformer blocks on EntityTransformerNet student.",
+    )
+    parser.add_argument(
+        "--aux-heads",
+        action="store_true",
+        default=False,
+        help="Enable auxiliary opponent-modeling heads on EntityTransformerNet student.",
+    )
+    parser.add_argument(
         "--heuristic-mix",
         type=float,
         default=0.25,
@@ -1085,6 +1103,9 @@ def main(argv: list[str] | None = None) -> None:
             n_heads=args.n_heads,
             n_layers=args.n_layers,
             use_privileged_critic=args.privileged_critic,
+            use_attn_pool=args.attn_pool,
+            use_swiglu=args.swiglu,
+            use_aux_heads=args.aux_heads,
         ).to(device)
     else:
         model = SlotActorCriticNet(hidden_dim=args.hidden_dim).to(device)

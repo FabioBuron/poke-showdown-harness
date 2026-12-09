@@ -291,6 +291,7 @@ class PPOTrainingPlayer(Player):
             "total_loss": 0.0,
             "kl_ref": 0.0,
             "approx_kl": 0.0,
+            "aux_loss": 0.0,
         }
         super().__init__(**kwargs)
 
@@ -598,6 +599,14 @@ class PPOTrainingPlayer(Player):
                 if (self.selfplay_mode or self.pbrs_start != self.pbrs_end)
                 else ""
             )
+            aux_metric = (
+                f"aux_loss={self.last_metrics.get('aux_loss', 0.0):.4f} | "
+                if (
+                    self.trainer.config.aux_loss_coef > 0.0
+                    or self.last_metrics.get("aux_loss", 0.0) > 0.0
+                )
+                else ""
+            )
             print(
                 f"Episode {self.episodes_finished}/{self.total_episodes} | "
                 f"{selfplay_metrics}"
@@ -607,6 +616,7 @@ class PPOTrainingPlayer(Player):
                 f"value_loss={self.last_metrics['value_loss']:.4f} | "
                 f"entropy={self.last_metrics['entropy']:.4f} | "
                 f"{kl_ref_metric}"
+                f"{aux_metric}"
                 f"{ent_c_metric}"
                 f"{pbrs_metric}"
                 f"lr={self.current_lr:.2e} | "
@@ -647,6 +657,9 @@ def build_or_load_model(
     n_heads: int = 4,
     n_layers: int = 2,
     use_privileged_critic: bool = False,
+    use_attn_pool: bool = False,
+    use_swiglu: bool = False,
+    use_aux_heads: bool = False,
 ) -> PolicyNet:
     """Create a fresh Actor-Critic model or resume from an existing checkpoint."""
     if init_from is not None:
@@ -656,7 +669,9 @@ def build_or_load_model(
             arch_info = (
                 f"arch=transformer, d_model={model.d_model}, "
                 f"n_heads={model.n_heads}, n_layers={model.n_layers}, "
-                f"priv_critic={model.use_privileged_critic}"
+                f"priv_critic={model.use_privileged_critic}, "
+                f"attn_pool={model.use_attn_pool}, swiglu={model.use_swiglu}, "
+                f"aux_heads={model.use_aux_heads}"
             )
         elif isinstance(model, SlotActorCriticNet):
             arch_info = f"arch=slot, hidden_dim={model.hidden_dim}"
@@ -675,6 +690,9 @@ def build_or_load_model(
             n_heads=n_heads,
             n_layers=n_layers,
             use_privileged_critic=use_privileged_critic,
+            use_attn_pool=use_attn_pool,
+            use_swiglu=use_swiglu,
+            use_aux_heads=use_aux_heads,
         ).to(device)
     if arch == "slot":
         return SlotActorCriticNet(hidden_dim=hidden_sizes[0]).to(device)
@@ -728,6 +746,9 @@ def _build_trainer_for_args(args: argparse.Namespace) -> tuple[str, PolicyNet, P
         n_heads=args.n_heads,
         n_layers=args.n_layers,
         use_privileged_critic=args.privileged_critic,
+        use_attn_pool=args.attn_pool,
+        use_swiglu=args.swiglu,
+        use_aux_heads=args.aux_heads,
     )
     need_ref = args.kl_ref_coef > 0.0 or (
         args.kl_ref_end is not None and args.kl_ref_end > 0.0
@@ -754,6 +775,7 @@ def _build_trainer_for_args(args: argparse.Namespace) -> tuple[str, PolicyNet, P
         value_clip_eps=args.value_clip_eps,
         kl_ref_coef=args.kl_ref_coef,
         target_kl=args.target_kl,
+        aux_loss_coef=args.aux_loss_coef,
     )
     trainer = PPOTrainer(
         model=model,
@@ -1219,6 +1241,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Enable asymmetric privileged Critic on fresh EntityTransformerNet.",
     )
     parser.add_argument(
+        "--attn-pool",
+        action="store_true",
+        default=False,
+        help="Enable masked attention pooling in fresh EntityTransformerNet.",
+    )
+    parser.add_argument(
+        "--swiglu",
+        action="store_true",
+        default=False,
+        help="Enable SwiGLU Transformer blocks in fresh EntityTransformerNet.",
+    )
+    parser.add_argument(
+        "--aux-heads",
+        action="store_true",
+        default=False,
+        help="Enable auxiliary opponent-modeling heads in fresh EntityTransformerNet.",
+    )
+    parser.add_argument(
+        "--aux-loss-coef",
+        type=float,
+        default=0.0,
+        help="Auxiliary opponent-modeling loss coefficient during PPO updates (default: 0.0).",
+    )
+    parser.add_argument(
         "--pool-mode",
         type=str,
         choices=("uniform", "pfsp"),
@@ -1266,6 +1312,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--kl-ref-end must be >= 0.0.")
     if args.target_kl < 0.0:
         parser.error("--target-kl must be >= 0.0.")
+    if args.aux_loss_coef < 0.0:
+        parser.error("--aux-loss-coef must be >= 0.0.")
     if args.epochs <= 0:
         parser.error("--epochs must be a positive integer.")
     if args.save_every < 0:

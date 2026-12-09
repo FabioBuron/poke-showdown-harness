@@ -339,7 +339,15 @@ class PPOTrainerTests(unittest.TestCase):
         metrics = trainer.update(buf, last_value=0.0)
         self.assertEqual(
             set(metrics.keys()),
-            {"policy_loss", "value_loss", "entropy", "total_loss", "kl_ref", "approx_kl"},
+            {
+                "policy_loss",
+                "value_loss",
+                "entropy",
+                "total_loss",
+                "kl_ref",
+                "approx_kl",
+                "aux_loss",
+            },
         )
         for key, value in metrics.items():
             self.assertIsInstance(value, float, msg=f"{key} should be float")
@@ -365,6 +373,7 @@ class PPOTrainerTests(unittest.TestCase):
                 "total_loss": 0.0,
                 "kl_ref": 0.0,
                 "approx_kl": 0.0,
+                "aux_loss": 0.0,
             },
         )
 
@@ -460,6 +469,8 @@ class PPOTrainerTests(unittest.TestCase):
             PPOConfig(kl_ref_coef=-0.01)
         with self.assertRaises(ValueError):
             PPOConfig(target_kl=-0.05)
+        with self.assertRaises(ValueError):
+            PPOConfig(aux_loss_coef=-0.1)
 
     def test_huber_and_clipped_value_loss(self) -> None:
         import copy
@@ -604,6 +615,102 @@ class PPOTrainerTests(unittest.TestCase):
         self.assertLess(step_calls, 20)
         self.assertEqual(step_calls, 2)
         self.assertGreater(metrics["approx_kl"], 1.5 * 1e-7)
+
+    def test_aux_opponent_modeling_loss_in_ppo_update(self) -> None:
+        from poke_harness.core.features import HISTORY_FEAT_DIM, HISTORY_SLOTS
+
+        torch.manual_seed(88)
+        model_on = EntityTransformerNet(
+            d_model=32,
+            n_heads=4,
+            n_layers=1,
+            use_attn_pool=True,
+            use_swiglu=True,
+            use_aux_heads=True,
+        )
+        model_off = EntityTransformerNet(
+            d_model=32,
+            n_heads=4,
+            n_layers=1,
+            use_attn_pool=True,
+            use_swiglu=True,
+            use_aux_heads=True,
+        )
+        model_off.load_state_dict(model_on.state_dict())
+        assert model_off.aux_opp_head is not None
+        aux_before_off = [p.detach().clone() for p in model_off.aux_opp_head.parameters()]
+
+        hist0_start = FEATURE_DIM - HISTORY_SLOTS * HISTORY_FEAT_DIM
+        moves_end = CONTEXT_DIM + MOVE_SLOTS * MOVE_FEAT_DIM
+        bench_end = moves_end + BENCH_SLOTS * BENCH_FEAT_DIM
+
+        def _make_aux_buf() -> RolloutBuffer:
+            buf = RolloutBuffer()
+            mask = np.array([True, True] + [False] * 7, dtype=bool)
+            for t in range(8):
+                obs = np.zeros(FEATURE_DIM, dtype=np.float32)
+                obs[CONTEXT_DIM:moves_end].reshape(MOVE_SLOTS, MOVE_FEAT_DIM)[:, 0] = 1.0
+                obs[moves_end:bench_end].reshape(BENCH_SLOTS, BENCH_FEAT_DIM)[:, 0] = 1.0
+                if t > 0 and t != 4:
+                    obs[hist0_start + 0] = 1.0  # hist_exists
+                    obs[hist0_start + 5] = 1.0 if (t % 2 == 1) else 0.0  # opp_was_switch
+                    obs[hist0_start + 8] = 0.25 if (t % 2 == 0) else 0.0  # opp_dmg_dealt_frac
+                with torch.inference_mode():
+                    act_t, lp_t, val_t = model_on.act(
+                        torch.as_tensor(obs).unsqueeze(0),
+                        torch.as_tensor(mask).unsqueeze(0),
+                    )
+                done = t in (3, 7)
+                buf.add(
+                    obs,
+                    mask,
+                    int(act_t.item()),
+                    float(lp_t.item()),
+                    1.0 if done else 0.0,
+                    float(val_t.item()),
+                    done,
+                )
+            return buf
+
+        buf_on = _make_aux_buf()
+        buf_on.compute_returns_and_advantages(0.0, 0.99, 0.95)
+        full_batch = next(buf_on.iter_minibatches(batch_size=8))
+        assert full_batch.aux_mask is not None
+        # t=0,1,2 have valid next-step history (t=3 is done=True -> masked; t=4,5,6 valid; t=7 done=True -> masked)
+        self.assertEqual(int(full_batch.aux_mask.sum().item()), 6)
+
+        trainer_on = PPOTrainer(
+            model_on,
+            PPOConfig(epochs=2, batch_size=8, lr=1e-3, aux_loss_coef=0.5),
+            device="cpu",
+        )
+        assert model_on.aux_opp_head is not None
+        aux_before_on = [p.detach().clone() for p in model_on.aux_opp_head.parameters()]
+        met_on = trainer_on.update(buf_on, last_value=0.0)
+        self.assertTrue(math.isfinite(met_on["aux_loss"]))
+        self.assertGreater(met_on["aux_loss"], 0.0)
+        for p in model_on.aux_opp_head.parameters():
+            self.assertIsNotNone(p.grad)
+            assert p.grad is not None
+            self.assertGreater(float(p.grad.abs().sum().item()), 0.0)
+        self.assertTrue(
+            any(
+                not torch.equal(b, a.detach())
+                for b, a in zip(aux_before_on, model_on.aux_opp_head.parameters(), strict=True)
+            )
+        )
+
+        # When aux_loss_coef=0.0, aux_opp_head is untouched and aux_loss==0.0
+        trainer_off = PPOTrainer(
+            model_off,
+            PPOConfig(epochs=2, batch_size=8, lr=1e-3, aux_loss_coef=0.0),
+            device="cpu",
+        )
+        met_off = trainer_off.update(_make_aux_buf(), last_value=0.0)
+        self.assertEqual(met_off["aux_loss"], 0.0)
+        for b, a in zip(aux_before_off, model_off.aux_opp_head.parameters(), strict=True):
+            self.assertIsNone(a.grad)
+            self.assertTrue(torch.equal(b, a.detach()))
 
 
 def _load_train_ppo_module():
@@ -1353,6 +1460,43 @@ class TrainPPOScriptTests(unittest.TestCase):
         logs = out.getvalue()
         self.assertIn("kl_ref=", logs)
         self.assertIn("ent_c=", logs)
+
+    def test_bundle2_cli_flags_build_model_and_config(self) -> None:
+        args = self.train_ppo.parse_args(
+            [
+                "--arch",
+                "transformer",
+                "--hidden-sizes",
+                "64",
+                "--n-heads",
+                "4",
+                "--n-layers",
+                "2",
+                "--attn-pool",
+                "--swiglu",
+                "--aux-heads",
+                "--aux-loss-coef",
+                "0.2",
+                "--device",
+                "cpu",
+            ]
+        )
+        self.assertTrue(args.attn_pool)
+        self.assertTrue(args.swiglu)
+        self.assertTrue(args.aux_heads)
+        self.assertAlmostEqual(args.aux_loss_coef, 0.2)
+
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.train_ppo.parse_args(["--aux-loss-coef", "-0.1"])
+
+        with redirect_stdout(io.StringIO()):
+            _, model, trainer = self.train_ppo._build_trainer_for_args(args)
+        self.assertIsInstance(model, EntityTransformerNet)
+        assert isinstance(model, EntityTransformerNet)
+        self.assertTrue(model.use_attn_pool)
+        self.assertTrue(model.use_swiglu)
+        self.assertTrue(model.use_aux_heads)
+        self.assertAlmostEqual(trainer.config.aux_loss_coef, 0.2)
 
 
 if __name__ == "__main__":

@@ -9,9 +9,15 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.distributions import Categorical
 
 from poke_harness.agents.nn_model import PolicyNet
-from poke_harness.core.features import PRIV_DIM
+from poke_harness.core.features import (
+    FEATURE_DIM_V4,
+    HISTORY_FEAT_DIM,
+    HISTORY_SLOTS,
+    PRIV_DIM,
+)
 from poke_harness.core.state import BattleState
 
 # PBRS audit constants:
@@ -124,6 +130,7 @@ class PPOConfig:
     value_clip_eps: float = 0.0
     kl_ref_coef: float = 0.0
     target_kl: float = 0.0
+    aux_loss_coef: float = 0.0
 
     def __post_init__(self) -> None:
         if self.value_loss_type not in ("mse", "huber"):
@@ -139,6 +146,8 @@ class PPOConfig:
             raise ValueError(f"kl_ref_coef must be >= 0.0, got {self.kl_ref_coef}")
         if self.target_kl < 0.0:
             raise ValueError(f"target_kl must be >= 0.0, got {self.target_kl}")
+        if self.aux_loss_coef < 0.0:
+            raise ValueError(f"aux_loss_coef must be >= 0.0, got {self.aux_loss_coef}")
 
 
 @dataclass
@@ -153,6 +162,8 @@ class RolloutBatch:
     advantages: torch.Tensor
     priv_obs: torch.Tensor | None = None
     old_values: torch.Tensor | None = None
+    aux_targets: torch.Tensor | None = None
+    aux_mask: torch.Tensor | None = None
 
 
 class RolloutBuffer:
@@ -276,6 +287,26 @@ class RolloutBuffer:
         log_probs_arr = np.asarray(self._log_probs, dtype=np.float32)
         values_arr = np.asarray(self._values, dtype=np.float32)
 
+        hist_total = HISTORY_SLOTS * HISTORY_FEAT_DIM
+        aux_targets_arr: np.ndarray | None = None
+        aux_mask_arr: np.ndarray | None = None
+        if obs_arr.shape[1] >= FEATURE_DIM_V4:
+            hist0_start = obs_arr.shape[1] - hist_total
+            aux_targets_arr = np.zeros((n, 2), dtype=np.float32)
+            aux_mask_arr = np.zeros(n, dtype=bool)
+            if n > 1:
+                dones_arr = np.asarray(self._dones, dtype=bool)
+                same_ep = ~dones_arr[:-1]
+                next_hist_exists = obs_arr[1:, hist0_start] > 0.5
+                valid = same_ep & next_hist_exists
+                aux_mask_arr[:-1] = valid
+                aux_targets_arr[:-1, 0] = np.where(
+                    valid, np.clip(obs_arr[1:, hist0_start + 5], 0.0, 1.0), 0.0
+                )
+                aux_targets_arr[:-1, 1] = np.where(
+                    valid, np.clip(obs_arr[1:, hist0_start + 8], 0.0, 1.0), 0.0
+                )
+
         indices = np.random.permutation(n)
         for start in range(0, n, batch_size):
             batch_idx = indices[start : start + batch_size]
@@ -296,6 +327,16 @@ class RolloutBuffer:
                     else None
                 ),
                 old_values=torch.as_tensor(values_arr[batch_idx], dtype=torch.float32),
+                aux_targets=(
+                    torch.as_tensor(aux_targets_arr[batch_idx], dtype=torch.float32)
+                    if aux_targets_arr is not None
+                    else None
+                ),
+                aux_mask=(
+                    torch.as_tensor(aux_mask_arr[batch_idx], dtype=torch.bool)
+                    if aux_mask_arr is not None
+                    else None
+                ),
             )
 
 
@@ -347,6 +388,7 @@ class PPOTrainer:
                 "total_loss": 0.0,
                 "kl_ref": 0.0,
                 "approx_kl": 0.0,
+                "aux_loss": 0.0,
             }
 
         if buffer.returns is None or buffer.advantages is None:
@@ -363,8 +405,12 @@ class PPOTrainer:
         total_losses: list[float] = []
         kl_ref_losses: list[float] = []
         approx_kls: list[float] = []
+        aux_losses: list[float] = []
 
         use_kl_ref = self.ref_model is not None and self.config.kl_ref_coef > 0.0
+        use_aux = self.config.aux_loss_coef > 0.0 and bool(
+            getattr(self.model, "use_aux_heads", False)
+        )
 
         for _ in range(self.config.epochs):
             epoch_approx_kls: list[float] = []
@@ -382,7 +428,32 @@ class PPOTrainer:
                     else None
                 )
 
-                if use_kl_ref:
+                aux_preds: torch.Tensor | None = None
+                if use_aux:
+                    logits, values, aux_preds = self.model.forward_with_aux(  # type: ignore[union-attr]
+                        obs, privileged_x=privileged_x
+                    )
+                    if not bool_masks.any(dim=-1).all():
+                        raise ValueError(
+                            "action_mask must contain at least one legal (True) action per row"
+                        )
+                    masked_logits = logits.masked_fill(~bool_masks, -1e9)
+                    if use_kl_ref:
+                        all_log_probs = F.log_softmax(masked_logits, dim=-1)
+                        log_probs = all_log_probs.gather(
+                            -1, actions.unsqueeze(-1)
+                        ).squeeze(-1)
+                        probs = torch.exp(all_log_probs)
+                        entropy = -torch.where(
+                            bool_masks,
+                            probs * all_log_probs,
+                            torch.zeros_like(all_log_probs),
+                        ).sum(dim=-1)
+                    else:
+                        dist = Categorical(logits=masked_logits)
+                        log_probs = dist.log_prob(actions)
+                        entropy = dist.entropy()
+                elif use_kl_ref:
                     logits, values = self.model(obs, privileged_x=privileged_x)
                     if not bool_masks.any(dim=-1).all():
                         raise ValueError(
@@ -459,11 +530,38 @@ class PPOTrainer:
                 else:
                     value_loss = v_loss_unclipped.mean()
 
+                if (
+                    use_aux
+                    and aux_preds is not None
+                    and batch.aux_targets is not None
+                    and batch.aux_mask is not None
+                ):
+                    aux_mask = batch.aux_mask.to(self.device)
+                    if bool(aux_mask.any().item()):
+                        aux_targets = batch.aux_targets.to(self.device)
+                        valid_preds = aux_preds[aux_mask]
+                        valid_targets = aux_targets[aux_mask]
+                        switch_loss = F.binary_cross_entropy_with_logits(
+                            valid_preds[:, 0], valid_targets[:, 0]
+                        )
+                        dmg_loss = F.smooth_l1_loss(
+                            torch.sigmoid(valid_preds[:, 1]), valid_targets[:, 1]
+                        )
+                        aux_loss = switch_loss + dmg_loss
+                        has_aux = True
+                    else:
+                        aux_loss = zero
+                        has_aux = False
+                else:
+                    aux_loss = zero
+                    has_aux = False
+
                 total_loss = (
                     policy_loss
                     + self.config.value_coef * value_loss
                     - self.config.entropy_coef * entropy_mean
                     + self.config.kl_ref_coef * kl_ref_loss
+                    + self.config.aux_loss_coef * aux_loss
                 )
 
                 self.optimizer.zero_grad()
@@ -481,6 +579,8 @@ class PPOTrainer:
                     epoch_approx_kls.append(approx_kl_val)
                     if use_kl_ref:
                         kl_ref_losses.append(float(kl_ref_loss.item()))
+                if has_aux:
+                    aux_losses.append(float(aux_loss.item()))
                 value_losses.append(float(value_loss.item()))
                 total_losses.append(float(total_loss.item()))
 
@@ -498,4 +598,5 @@ class PPOTrainer:
             "total_loss": float(np.mean(total_losses)),
             "kl_ref": float(np.mean(kl_ref_losses)) if kl_ref_losses else 0.0,
             "approx_kl": float(np.mean(approx_kls)) if approx_kls else 0.0,
+            "aux_loss": float(np.mean(aux_losses)) if aux_losses else 0.0,
         }

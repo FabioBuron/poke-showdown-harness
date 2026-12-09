@@ -999,6 +999,169 @@ class TestBattleHistoryTrackerAndV4State(unittest.TestCase):
             places=6,
         )
 
+    def test_v5_tactical_move_and_bench_features(self) -> None:
+        # 1. status_move_blocked: already statused, Sleep Clause, thunderwave vs Ground, rest NOT blocked,
+        #    stunspore/sleeppowder vs Grass NOT blocked, glare vs Ghost NOT blocked, toxic vs Poison blocked
+        def _extract_moves(
+            my_species: str,
+            move_ids: list[str],
+            opp_species: str,
+            *,
+            opp_status: Status | None = None,
+            opp_bench_sleep: bool = False,
+            my_hp: str = "100/100",
+            opp_moves: list[str] | None = None,
+        ):
+            b = Battle(
+                f"battle-v5-{my_species}-{opp_species}",
+                "player1",
+                logging.getLogger("test_state"),
+                gen=1,
+            )
+            my_act = _make_gen1_pokemon(my_species, move_ids=move_ids, hp=my_hp, active=True)
+            opp_act = _make_gen1_pokemon(
+                opp_species, move_ids=opp_moves, hp="100/100", active=True, status=opp_status
+            )
+            b._team = {"p1: My": my_act}
+            b._available_moves = list(my_act.moves.values())
+            b._available_switches = []
+            b._opponent_team = {"p2: Opp": opp_act}
+            if opp_bench_sleep:
+                opp_slp = _make_gen1_pokemon("snorlax", hp="80/100", status=Status.SLP)
+                b._opponent_team["p2: Snorlax"] = opp_slp
+            st = extract_battle_state(b)
+            return {m.id: m for m in st.my_moves}, st
+
+        # Already statused opponent -> thunderwave, sleeppowder, toxic blocked, rest NOT blocked
+        moves_par, _ = _extract_moves(
+            "chansey",
+            ["thunderwave", "sleeppowder", "toxic", "rest"],
+            "tauros",
+            opp_status=Status.PAR,
+            my_hp="40/100",
+        )
+        self.assertTrue(moves_par["thunderwave"].status_move_blocked)
+        self.assertTrue(moves_par["sleeppowder"].status_move_blocked)
+        self.assertTrue(moves_par["toxic"].status_move_blocked)
+        self.assertFalse(moves_par["rest"].status_move_blocked)
+
+        # Sleep Clause -> sleeppowder blocked, thunderwave NOT blocked, rest NOT blocked
+        moves_slp, _ = _extract_moves(
+            "exeggutor",
+            ["sleeppowder", "thunderwave", "rest"],
+            "tauros",
+            opp_bench_sleep=True,
+            my_hp="50/100",
+        )
+        self.assertTrue(moves_slp["sleeppowder"].status_move_blocked)
+        self.assertFalse(moves_slp["thunderwave"].status_move_blocked)
+        self.assertFalse(moves_slp["rest"].status_move_blocked)
+
+        # Type immunities in Gen 1:
+        # - thunderwave vs Ground (rhydon) -> blocked
+        # - stunspore & sleeppowder vs Grass (victreebel) -> NOT blocked in Gen 1
+        # - glare vs Ghost (gengar) -> NOT blocked in Gen 1
+        # - toxic & poisonpowder vs Poison (gengar) -> blocked
+        moves_gnd, _ = _extract_moves("jolteon", ["thunderwave"], "rhydon")
+        self.assertTrue(moves_gnd["thunderwave"].status_move_blocked)
+
+        moves_grass, _ = _extract_moves("exeggutor", ["sleeppowder", "stunspore"], "victreebel")
+        self.assertFalse(moves_grass["sleeppowder"].status_move_blocked)
+        self.assertFalse(moves_grass["stunspore"].status_move_blocked)
+
+        moves_ghost, _ = _extract_moves("arbok", ["glare", "toxic", "poisonpowder"], "gengar")
+        self.assertFalse(moves_ghost["glare"].status_move_blocked)
+        self.assertTrue(moves_ghost["toxic"].status_move_blocked)
+        self.assertTrue(moves_ghost["poisonpowder"].status_move_blocked)
+
+        # 2. heal_net_gain & is_partial_trap
+        # Chansey at 90% HP vs Tauros -> heal_amount=0.10 < threat -> heal_net_gain == 0.0
+        moves_hi, _ = _extract_moves(
+            "chansey",
+            ["softboiled", "wrap"],
+            "tauros",
+            my_hp="90/100",
+            opp_moves=["bodyslam"],
+        )
+        self.assertAlmostEqual(moves_hi["softboiled"].heal_net_gain, 0.0)
+        self.assertTrue(moves_hi["wrap"].is_partial_trap)
+        self.assertFalse(moves_hi["softboiled"].is_partial_trap)
+
+        # Chansey at 30% HP vs Chansey (with weak seismic toss ~25% dmg) -> heal_amount=0.50 > threat -> positive
+        moves_lo, st_lo = _extract_moves(
+            "chansey",
+            ["softboiled", "rest", "clamp", "firespin", "bind"],
+            "chansey",
+            my_hp="30/100",
+            opp_moves=["seismictoss", "softboiled", "thunderwave", "icebeam"],
+        )
+        self.assertGreater(moves_lo["softboiled"].heal_net_gain, 0.1)
+        self.assertGreater(moves_lo["rest"].heal_net_gain, moves_lo["softboiled"].heal_net_gain)
+        self.assertAlmostEqual(
+            moves_lo["softboiled"].heal_net_gain,
+            max(0.0, 0.5 - max(st_lo.opp_max_expected_damage, st_lo.opponent_active.expected_unrevealed_max_dmg)),
+            places=5,
+        )
+        self.assertTrue(moves_lo["clamp"].is_partial_trap)
+        self.assertTrue(moves_lo["firespin"].is_partial_trap)
+        self.assertTrue(moves_lo["bind"].is_partial_trap)
+
+        # 3. Bench tactical features: opp_expected_damage_vs_bench, bench_max_expected_damage_vs_opp, bench_is_safe_pivot
+        b_bench = Battle("battle-v5-bench", "player1", logging.getLogger("test_state"), gen=1)
+        my_act = _make_gen1_pokemon("tauros", move_ids=["bodyslam"], hp="50/100", active=True)
+        # Safe pivot: Golem (Rock/Ground) vs Zapdos (Electric/Flying with Thunderbolt/DrillPeck)
+        golem_safe = _make_gen1_pokemon(
+            "golem", move_ids=["rockslide", "earthquake"], hp="100/100"
+        )
+        # Unsafe pivot: Gyarados (4x weak to Thunderbolt) at 60% HP
+        gyarados_unsafe = _make_gen1_pokemon(
+            "gyarados", move_ids=["hydropump", "bodyslam"], hp="60/100"
+        )
+        # Sleeping bench mon -> never safe pivot even at 100% HP
+        snorlax_slp = _make_gen1_pokemon(
+            "snorlax", move_ids=["bodyslam"], hp="100/100", status=Status.SLP
+        )
+        # Fainted bench mon -> 0.0 damages, False safe pivot
+        jynx_fnt = _make_gen1_pokemon(
+            "jynx", move_ids=["blizzard"], hp="0/100", status=Status.FNT
+        )
+        opp_zapdos = _make_gen1_pokemon(
+            "zapdos",
+            move_ids=["thunderbolt", "drillpeck", "thunderwave", "agility"],
+            hp="100/100",
+            active=True,
+        )
+        b_bench._team = {
+            "p1: Tauros": my_act,
+            "p1: Golem": golem_safe,
+            "p1: Gyarados": gyarados_unsafe,
+            "p1: Snorlax": snorlax_slp,
+            "p1: Jynx": jynx_fnt,
+        }
+        b_bench._available_moves = list(my_act.moves.values())
+        b_bench._available_switches = [golem_safe, gyarados_unsafe, snorlax_slp]
+        b_bench._opponent_team = {"p2: Zapdos": opp_zapdos}
+
+        st_bench = extract_battle_state(b_bench)
+        by_sp = {p.species: p for p in st_bench.my_bench}
+
+        # Golem resists Drill Peck (0.5x) and is immune to Thunderbolt (0x) -> low opp dmg, high Rock Slide dmg, safe pivot!
+        self.assertLess(by_sp["golem"].opp_expected_damage_vs_bench, 0.25)
+        self.assertGreater(by_sp["golem"].bench_max_expected_damage_vs_opp, 0.4)
+        self.assertTrue(by_sp["golem"].bench_is_safe_pivot)
+
+        # Gyarados takes >80% from Thunderbolt -> NOT safe pivot
+        self.assertGreater(by_sp["gyarados"].opp_expected_damage_vs_bench, 0.7)
+        self.assertFalse(by_sp["gyarados"].bench_is_safe_pivot)
+
+        # Sleeping Snorlax -> NOT safe pivot
+        self.assertFalse(by_sp["snorlax"].bench_is_safe_pivot)
+
+        # Fainted Jynx -> exact 0.0 damages and False safe pivot
+        self.assertEqual(by_sp["jynx"].opp_expected_damage_vs_bench, 0.0)
+        self.assertEqual(by_sp["jynx"].bench_max_expected_damage_vs_opp, 0.0)
+        self.assertFalse(by_sp["jynx"].bench_is_safe_pivot)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -185,6 +185,9 @@ class PretrainBCTests(unittest.TestCase):
                 "--distill-temp",
                 "1.15",
                 "--privileged-critic",
+                "--attn-pool",
+                "--swiglu",
+                "--aux-heads",
                 "--heuristic-mix",
                 "0.25",
                 "--device",
@@ -198,6 +201,9 @@ class PretrainBCTests(unittest.TestCase):
         self.assertEqual(args.teacher, "nn:models/nn_medium_sp2.pt")
         self.assertAlmostEqual(args.distill_temp, 1.15)
         self.assertTrue(args.privileged_critic)
+        self.assertTrue(args.attn_pool)
+        self.assertTrue(args.swiglu)
+        self.assertTrue(args.aux_heads)
         self.assertAlmostEqual(args.heuristic_mix, 0.25)
         self.assertEqual(args.device, "cpu")
 

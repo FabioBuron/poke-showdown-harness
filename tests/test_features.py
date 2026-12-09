@@ -19,10 +19,12 @@ from poke_harness.core.features import (
     FEATURE_DIM,
     FEATURE_DIM_V2,
     FEATURE_DIM_V3,
+    FEATURE_DIM_V4,
     GLOBAL_FEATURE_DIM,
     HISTORY_FEAT_DIM,
     HISTORY_SLOTS,
     MOVE_FEAT_DIM,
+    MOVE_FEAT_DIM_V3,
     MOVE_FEATURE_DIM,
     MOVE_SLOTS,
     MY_ACTIVE_MATCHUP_DIM,
@@ -43,6 +45,7 @@ from poke_harness.core.features import (
     encode_battle_state_for_dim,
     encode_battle_state_v2,
     encode_battle_state_v3,
+    encode_battle_state_v4,
     encode_privileged_opponent_team,
 )
 from poke_harness.core.state import (
@@ -119,7 +122,8 @@ def _make_bench(
 
 class TestEncodeBattleState(unittest.TestCase):
     def test_dtype_and_shape(self) -> None:
-        self.assertEqual(FEATURE_DIM, 324)
+        self.assertEqual(FEATURE_DIM, 351)
+        self.assertEqual(FEATURE_DIM_V4, 324)
         self.assertEqual(FEATURE_DIM_V3, 233)
         self.assertEqual(FEATURE_DIM_V2, 156)
         self.assertEqual(
@@ -677,8 +681,8 @@ class TestEncodeBattleState(unittest.TestCase):
             history=[h_t1],
         )
 
-        v4 = encode_battle_state(state)
-        v4_disp = encode_battle_state_for_dim(state, FEATURE_DIM)
+        v4 = encode_battle_state_v4(state)
+        v4_disp = encode_battle_state_for_dim(state, FEATURE_DIM_V4)
         self.assertEqual(v4.shape, (324,))
         self.assertTrue(np.array_equal(v4, v4_disp))
         self.assertTrue(bool(np.all(np.isfinite(v4))))
@@ -698,11 +702,11 @@ class TestEncodeBattleState(unittest.TestCase):
         self.assertAlmostEqual(float(v4[belief_start + 2]), 0.85, places=6)
         self.assertAlmostEqual(float(v4[belief_start + 6]), 0.62, places=6)
 
-        # Opp bench beliefs [10:16] of slot 0
+        # Opp bench beliefs [10:16] of slot 0 (v4 uses 19-dim moves and 9-dim bench)
         opp_bench_start = (
             CONTEXT_DIM
-            + MOVE_SLOTS * MOVE_FEAT_DIM
-            + BENCH_SLOTS * BENCH_FEAT_DIM
+            + MOVE_SLOTS * MOVE_FEAT_DIM_V3
+            + BENCH_SLOTS * 9
         )
         self.assertAlmostEqual(float(v4[opp_bench_start + 11]), 0.7, places=6)
         self.assertAlmostEqual(float(v4[opp_bench_start + 13]), 0.95, places=6)
@@ -723,6 +727,47 @@ class TestEncodeBattleState(unittest.TestCase):
         v3_disp = encode_battle_state_for_dim(state, FEATURE_DIM_V3)
         self.assertEqual(v3.shape, (233,))
         self.assertTrue(np.array_equal(v3, v3_disp))
+
+    def test_v5_tactical_move_and_bench_features_and_351_dispatch(self) -> None:
+        mv = _make_move("wrap", category="physical", base_power=15).model_copy(
+            update={
+                "status_move_blocked": True,
+                "heal_net_gain": 0.42,
+                "is_partial_trap": True,
+            }
+        )
+        bench = _make_bench("golem").model_copy(
+            update={
+                "opp_expected_damage_vs_bench": 0.18,
+                "bench_max_expected_damage_vs_opp": 0.77,
+                "bench_is_safe_pivot": True,
+            }
+        )
+        state = BattleState(
+            turn=8,
+            my_active=_make_active(),
+            my_moves=[mv],
+            my_bench=[bench],
+            opponent_active=_make_active("zapdos"),
+            opponent_remaining_pokemon=5,
+            force_switch=False,
+        )
+        v5 = encode_battle_state(state)
+        self.assertEqual(v5.shape, (351,))
+        self.assertTrue(np.array_equal(v5, encode_battle_state_for_dim(state, 351)))
+        self.assertEqual(encode_battle_state_for_dim(state, 324).shape, (324,))
+        self.assertEqual(encode_battle_state_for_dim(state, 233).shape, (233,))
+        self.assertEqual(encode_battle_state_for_dim(state, 156).shape, (156,))
+
+        moves_start = CONTEXT_DIM
+        self.assertEqual(float(v5[moves_start + 19]), 1.0)
+        self.assertAlmostEqual(float(v5[moves_start + 20]), 0.42, places=6)
+        self.assertEqual(float(v5[moves_start + 21]), 1.0)
+
+        bench_start = CONTEXT_DIM + MOVE_SLOTS * MOVE_FEAT_DIM
+        self.assertAlmostEqual(float(v5[bench_start + 9]), 0.18, places=6)
+        self.assertAlmostEqual(float(v5[bench_start + 10]), 0.77, places=6)
+        self.assertEqual(float(v5[bench_start + 11]), 1.0)
 
     def test_fast_scalar_clamp_matches_np_clip_and_bit_identical_float32(self) -> None:
         from poke_harness.core.features import _clip01, _clip_boost
@@ -773,11 +818,14 @@ class TestEncodeBattleState(unittest.TestCase):
         ):
             ref_v2 = encode_battle_state_for_dim(state, FEATURE_DIM_V2)
             ref_v3 = encode_battle_state_for_dim(state, FEATURE_DIM_V3)
-            ref_v4 = encode_battle_state_for_dim(state, FEATURE_DIM)
+            ref_v4 = encode_battle_state_for_dim(state, FEATURE_DIM_V4)
+            ref_v5 = encode_battle_state_for_dim(state, FEATURE_DIM)
 
         fast_v2 = encode_battle_state_for_dim(state, FEATURE_DIM_V2)
         fast_v3 = encode_battle_state_for_dim(state, FEATURE_DIM_V3)
-        fast_v4 = encode_battle_state_for_dim(state, FEATURE_DIM)
+        fast_v4 = encode_battle_state_for_dim(state, FEATURE_DIM_V4)
+        fast_v5 = encode_battle_state_for_dim(state, FEATURE_DIM)
         self.assertEqual(fast_v2.tobytes(), ref_v2.tobytes())
         self.assertEqual(fast_v3.tobytes(), ref_v3.tobytes())
         self.assertEqual(fast_v4.tobytes(), ref_v4.tobytes())
+        self.assertEqual(fast_v5.tobytes(), ref_v5.tobytes())

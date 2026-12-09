@@ -115,6 +115,9 @@ def extract_model_spec(model: PolicyNet) -> dict[str, Any]:
             "use_privileged_critic": model.use_privileged_critic,
             "priv_slots": model.priv_slots,
             "priv_dim": model.priv_dim,
+            "use_attn_pool": model.use_attn_pool,
+            "use_swiglu": model.use_swiglu,
+            "use_aux_heads": model.use_aux_heads,
         }
     if isinstance(model, SlotActorCriticNet):
         return {
@@ -161,6 +164,9 @@ def build_model_from_spec(spec: dict[str, Any], device: str = "cpu") -> PolicyNe
             use_privileged_critic=spec.get("use_privileged_critic", False),
             priv_slots=spec["priv_slots"],
             priv_dim=spec["priv_dim"],
+            use_attn_pool=spec.get("use_attn_pool", False),
+            use_swiglu=spec.get("use_swiglu", False),
+            use_aux_heads=spec.get("use_aux_heads", False),
         ).to(device)
     if arch == "slot":
         return SlotActorCriticNet(
@@ -808,6 +814,7 @@ class ParallelRolloutCoordinator:
             "total_loss": 0.0,
             "kl_ref": 0.0,
             "approx_kl": 0.0,
+            "aux_loss": 0.0,
         }
 
         self.pool: SnapshotPool | None = None
@@ -959,6 +966,14 @@ class ParallelRolloutCoordinator:
             if (self.opponent == "selfplay" or self.pbrs_start != self.pbrs_end)
             else ""
         )
+        aux_metric = (
+            f"aux_loss={self.last_metrics.get('aux_loss', 0.0):.4f} | "
+            if (
+                self.trainer.config.aux_loss_coef > 0.0
+                or self.last_metrics.get("aux_loss", 0.0) > 0.0
+            )
+            else ""
+        )
         print(
             f"Episode {self.episodes_finished}/{self.total_episodes} | "
             f"{selfplay_metrics}"
@@ -968,6 +983,7 @@ class ParallelRolloutCoordinator:
             f"value_loss={self.last_metrics['value_loss']:.4f} | "
             f"entropy={self.last_metrics['entropy']:.4f} | "
             f"{kl_ref_metric}"
+            f"{aux_metric}"
             f"{ent_c_metric}"
             f"{pbrs_metric}"
             f"lr={self.current_lr:.2e} | "
