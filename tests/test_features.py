@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import math
 import unittest
+import unittest.mock
 
 import numpy as np
 from poke_env.battle import Battle, Move, Pokemon, Status
@@ -722,3 +723,61 @@ class TestEncodeBattleState(unittest.TestCase):
         v3_disp = encode_battle_state_for_dim(state, FEATURE_DIM_V3)
         self.assertEqual(v3.shape, (233,))
         self.assertTrue(np.array_equal(v3, v3_disp))
+
+    def test_fast_scalar_clamp_matches_np_clip_and_bit_identical_float32(self) -> None:
+        from poke_harness.core.features import _clip01, _clip_boost
+
+        for val in (-100.0, -0.5, 0.0, 0.25, 0.9999999, 1.0, 1.5, float("inf"), float("-inf")):
+            self.assertEqual(
+                np.float32(_clip01(val)).tobytes(),
+                np.float32(float(np.clip(val, 0.0, 1.0))).tobytes(),
+            )
+        self.assertEqual(_clip01(-0.0), 0.0)
+        for b in (-20.0, -6.0, -1.0, 0.0, 3.0, 6.0, 20.0, float("inf"), float("-inf")):
+            self.assertEqual(
+                np.float32(_clip_boost(b)).tobytes(),
+                np.float32(float(np.clip(b, -6.0, 6.0))).tobytes(),
+            )
+
+        # Verify v2 (156), v3 (233), and v4 (324) produce identical float32 bytes vs np.clip
+        act = _make_active(
+            "tauros",
+            hp_fraction=1.25,
+            status="BRN",
+            boosts={"atk": 9, "def": -8, "spa": 2, "spd": 0, "spe": -3},
+            base_speed=110,
+            level=80,
+        )
+        opp = _make_active(
+            "chansey",
+            hp_fraction=-0.1,
+            status="SLP",
+            boosts={"atk": -7, "def": 7},
+            base_speed=50,
+            level=80,
+        )
+        mv = _make_move(base_power=120, accuracy=85.0, type_multiplier=2.0).model_copy(
+            update={"expected_damage": 1.3, "accuracy_weighted_damage": 0.95, "pp_fraction": 1.2}
+        )
+        state = BattleState(
+            turn=15,
+            my_active=act,
+            my_moves=[mv],
+            my_bench=[_make_bench(hp_fraction=1.1, offensive_multiplier=6.0)],
+            opponent_active=opp,
+            opponent_remaining_pokemon=5,
+            force_switch=False,
+        )
+        with unittest.mock.patch("poke_harness.core.features._clip01", side_effect=lambda x: float(np.clip(x, 0.0, 1.0))), unittest.mock.patch(
+            "poke_harness.core.features._clip_boost", side_effect=lambda x: float(np.clip(x, -6.0, 6.0))
+        ):
+            ref_v2 = encode_battle_state_for_dim(state, FEATURE_DIM_V2)
+            ref_v3 = encode_battle_state_for_dim(state, FEATURE_DIM_V3)
+            ref_v4 = encode_battle_state_for_dim(state, FEATURE_DIM)
+
+        fast_v2 = encode_battle_state_for_dim(state, FEATURE_DIM_V2)
+        fast_v3 = encode_battle_state_for_dim(state, FEATURE_DIM_V3)
+        fast_v4 = encode_battle_state_for_dim(state, FEATURE_DIM)
+        self.assertEqual(fast_v2.tobytes(), ref_v2.tobytes())
+        self.assertEqual(fast_v3.tobytes(), ref_v3.tobytes())
+        self.assertEqual(fast_v4.tobytes(), ref_v4.tobytes())

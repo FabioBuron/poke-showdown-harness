@@ -233,6 +233,10 @@ class PPOTrainingPlayer(Player):
         selfplay_mode: bool = False,
         pbrs_start: float = 1.0,
         pbrs_end: float = 1.0,
+        entropy_start: float | None = None,
+        entropy_end: float | None = None,
+        kl_ref_start: float | None = None,
+        kl_ref_end: float | None = None,
         **kwargs: Any,
     ) -> None:
         self.trainer = trainer
@@ -252,6 +256,14 @@ class PPOTrainingPlayer(Player):
         self.pbrs_start = float(pbrs_start)
         self.pbrs_end = float(pbrs_end)
         self.current_pbrs_scale = self.pbrs_start
+        self.entropy_start = float(
+            trainer.config.entropy_coef if entropy_start is None else entropy_start
+        )
+        self.entropy_end = None if entropy_end is None else float(entropy_end)
+        self.kl_ref_start = float(
+            trainer.config.kl_ref_coef if kl_ref_start is None else kl_ref_start
+        )
+        self.kl_ref_end = None if kl_ref_end is None else float(kl_ref_end)
         self._start_time = time.monotonic()
         self._pending: dict[str, PendingTransition] = {}
         self._trajectories: dict[str, list[CompletedTransition]] = {}
@@ -277,6 +289,8 @@ class PPOTrainingPlayer(Player):
             "value_loss": 0.0,
             "entropy": 0.0,
             "total_loss": 0.0,
+            "kl_ref": 0.0,
+            "approx_kl": 0.0,
         }
         super().__init__(**kwargs)
 
@@ -308,8 +322,25 @@ class PPOTrainingPlayer(Player):
             )
             self._inference_model.eval()
 
-    def _run_update(self, last_value: float) -> dict[str, float]:
+    def _apply_schedules(self) -> None:
         self._apply_linear_lr()
+        if self.entropy_end is not None:
+            self.trainer.config.entropy_coef = compute_linear_scale(
+                self.entropy_start,
+                self.entropy_end,
+                self.episodes_finished,
+                self.total_episodes,
+            )
+        if self.kl_ref_end is not None:
+            self.trainer.config.kl_ref_coef = compute_linear_scale(
+                self.kl_ref_start,
+                self.kl_ref_end,
+                self.episodes_finished,
+                self.total_episodes,
+            )
+
+    def _run_update(self, last_value: float) -> dict[str, float]:
+        self._apply_schedules()
         metrics = self.trainer.update(self.buffer, last_value=last_value)
         self.buffer.clear()
         self._sync_inference_model()
@@ -319,7 +350,7 @@ class PPOTrainingPlayer(Player):
 
     def _estimate_value(self, obs: np.ndarray) -> float:
         self._inference_model.eval()
-        with torch.no_grad():
+        with torch.inference_mode():
             obs_t = torch.as_tensor(
                 obs, dtype=torch.float32, device=self._inference_device
             ).unsqueeze(0)
@@ -386,7 +417,7 @@ class PPOTrainingPlayer(Player):
             return self.choose_random_move(battle)
 
         self._inference_model.eval()
-        with torch.no_grad():
+        with torch.inference_mode():
             obs_t = torch.as_tensor(
                 obs, dtype=torch.float32, device=self._inference_device
             ).unsqueeze(0)
@@ -549,6 +580,19 @@ class PPOTrainingPlayer(Player):
                 )
             else:
                 selfplay_metrics = ""
+            kl_ref_metric = (
+                f"kl_ref={self.last_metrics.get('kl_ref', 0.0):.4f} | "
+                if (
+                    self.trainer.config.kl_ref_coef > 0.0
+                    or self.last_metrics.get("kl_ref", 0.0) > 0.0
+                )
+                else ""
+            )
+            ent_c_metric = (
+                f"ent_c={self.trainer.config.entropy_coef:.4f} | "
+                if self.entropy_end is not None
+                else ""
+            )
             pbrs_metric = (
                 f"pbrs={self.current_pbrs_scale:.2f} | "
                 if (self.selfplay_mode or self.pbrs_start != self.pbrs_end)
@@ -562,6 +606,8 @@ class PPOTrainingPlayer(Player):
                 f"policy_loss={self.last_metrics['policy_loss']:.4f} | "
                 f"value_loss={self.last_metrics['value_loss']:.4f} | "
                 f"entropy={self.last_metrics['entropy']:.4f} | "
+                f"{kl_ref_metric}"
+                f"{ent_c_metric}"
                 f"{pbrs_metric}"
                 f"lr={self.current_lr:.2e} | "
                 f"updates={self.updates_completed} | "
@@ -683,14 +729,38 @@ def _build_trainer_for_args(args: argparse.Namespace) -> tuple[str, PolicyNet, P
         n_layers=args.n_layers,
         use_privileged_critic=args.privileged_critic,
     )
+    need_ref = args.kl_ref_coef > 0.0 or (
+        args.kl_ref_end is not None and args.kl_ref_end > 0.0
+    )
+    ref_model: PolicyNet | None = None
+    if need_ref:
+        if args.kl_ref_model is not None:
+            ref_model = load_checkpoint(args.kl_ref_model, device=device)
+        else:
+            ref_model = copy.deepcopy(model).to(device)
+        ref_model.eval()
+        for param in ref_model.parameters():
+            param.requires_grad_(False)
+
     config = PPOConfig(
+        gamma=args.gamma,
+        gae_lambda=args.gae_lambda,
         lr=args.lr,
         epochs=args.epochs,
         batch_size=args.batch_size,
         entropy_coef=args.entropy_coef,
         shaping_weight=args.shaping_weight,
+        value_loss_type=args.value_loss_type,
+        value_clip_eps=args.value_clip_eps,
+        kl_ref_coef=args.kl_ref_coef,
+        target_kl=args.target_kl,
     )
-    trainer = PPOTrainer(model=model, config=config, device=device)
+    trainer = PPOTrainer(
+        model=model,
+        config=config,
+        device=device,
+        ref_model=ref_model,
+    )
     return device, model, trainer
 
 
@@ -710,6 +780,10 @@ def _run_parallel_training(args: argparse.Namespace, ports: list[int]) -> None:
         min_lr=args.min_lr,
         pbrs_start=args.pbrs_start,
         pbrs_end=args.pbrs_end,
+        entropy_start=args.entropy_coef,
+        entropy_end=args.entropy_end,
+        kl_ref_start=args.kl_ref_coef,
+        kl_ref_end=args.kl_ref_end,
         selfplay_chunk=args.selfplay_chunk,
         anchor_prob=args.anchor_prob,
         snapshot_every=args.snapshot_every,
@@ -812,6 +886,10 @@ async def run_training(args: argparse.Namespace) -> None:
         selfplay_mode=(args.opponent == "selfplay"),
         pbrs_start=args.pbrs_start,
         pbrs_end=args.pbrs_end,
+        entropy_start=args.entropy_coef,
+        entropy_end=args.entropy_end,
+        kl_ref_start=args.kl_ref_coef,
+        kl_ref_end=args.kl_ref_end,
         battle_format=DEFAULT_BATTLE_FORMAT,
         server_configuration=server_config,
         account_configuration=trainer_account,
@@ -963,6 +1041,61 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=float,
         default=0.01,
         help="Entropy bonus coefficient for PPO updates (default: 0.01).",
+    )
+    parser.add_argument(
+        "--entropy-end",
+        type=float,
+        default=None,
+        help="Optional final entropy coefficient for linear annealing.",
+    )
+    parser.add_argument(
+        "--gamma",
+        type=float,
+        default=0.99,
+        help="Discount factor gamma for GAE/returns (default: 0.99).",
+    )
+    parser.add_argument(
+        "--gae-lambda",
+        type=float,
+        default=0.95,
+        help="GAE lambda parameter (default: 0.95).",
+    )
+    parser.add_argument(
+        "--value-loss-type",
+        type=str,
+        choices=("mse", "huber"),
+        default="mse",
+        help="Critic loss function ('mse' or 'huber', default: 'mse').",
+    )
+    parser.add_argument(
+        "--value-clip-eps",
+        type=float,
+        default=0.0,
+        help="PPO2 value clipping epsilon (>0 enables value clipping, default: 0.0).",
+    )
+    parser.add_argument(
+        "--kl-ref-coef",
+        type=float,
+        default=0.0,
+        help="KL regularization coefficient toward frozen reference policy (default: 0.0).",
+    )
+    parser.add_argument(
+        "--kl-ref-end",
+        type=float,
+        default=None,
+        help="Optional final KL reference coefficient for linear annealing.",
+    )
+    parser.add_argument(
+        "--kl-ref-model",
+        type=str,
+        default=None,
+        help="Optional checkpoint path for frozen KL reference policy.",
+    )
+    parser.add_argument(
+        "--target-kl",
+        type=float,
+        default=0.0,
+        help="Optional approx KL early-stopping threshold per update (0 disables, default: 0.0).",
     )
     parser.add_argument(
         "--epochs",
@@ -1119,6 +1252,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--batch-size must be a positive integer.")
     if args.entropy_coef < 0.0:
         parser.error("--entropy-coef must be >= 0.0.")
+    if args.entropy_end is not None and args.entropy_end < 0.0:
+        parser.error("--entropy-end must be >= 0.0.")
+    if not (0.0 <= args.gamma <= 1.0):
+        parser.error("--gamma must be between 0.0 and 1.0.")
+    if not (0.0 <= args.gae_lambda <= 1.0):
+        parser.error("--gae-lambda must be between 0.0 and 1.0.")
+    if args.value_clip_eps < 0.0:
+        parser.error("--value-clip-eps must be >= 0.0.")
+    if args.kl_ref_coef < 0.0:
+        parser.error("--kl-ref-coef must be >= 0.0.")
+    if args.kl_ref_end is not None and args.kl_ref_end < 0.0:
+        parser.error("--kl-ref-end must be >= 0.0.")
+    if args.target_kl < 0.0:
+        parser.error("--target-kl must be >= 0.0.")
     if args.epochs <= 0:
         parser.error("--epochs must be a positive integer.")
     if args.save_every < 0:

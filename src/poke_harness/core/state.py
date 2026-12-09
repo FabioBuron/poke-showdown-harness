@@ -799,6 +799,9 @@ def _estimate_move_damage(
         defender_hp_fraction=defender_state.hp_fraction,
         defender_has_reflect=defender_state.has_reflect,
         defender_has_light_screen=defender_state.has_light_screen,
+        attacker_base_speed=(
+            attacker_state.base_speed if attacker_state.base_speed > 0 else None
+        ),
     )
 
 

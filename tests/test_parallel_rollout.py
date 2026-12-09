@@ -238,6 +238,88 @@ class TestParallelRollout(unittest.TestCase):
             self.assertIn("Simulated worker crash", str(ctx.exception))
             self.assertEqual(mp.active_children(), [])
 
+    def test_batch_order_drains_all_ready_conns_before_update_and_anneals(self) -> None:
+        from unittest.mock import patch
+
+        torch.manual_seed(13)
+        model = EntityTransformerNet(d_model=32, n_heads=4, n_layers=1)
+        ref_model = EntityTransformerNet(d_model=32, n_heads=4, n_layers=1)
+        trainer = PPOTrainer(
+            model=model,
+            config=PPOConfig(
+                lr=1e-3,
+                epochs=1,
+                batch_size=8,
+                entropy_coef=0.05,
+                kl_ref_coef=0.04,
+            ),
+            device="cpu",
+            ref_model=ref_model,
+        )
+
+        # Two workers each return 2 episodes of 3 steps (=6 steps each, rollout_steps=6).
+        # Because wait() returns both ready connections in the same batch, coordinator
+        # must drain both before calling _run_update() once with all 12 steps.
+        real_wait = mp.connection.wait
+        update_buffer_sizes: list[int] = []
+
+        def synchronized_wait(conns: list[Any], timeout: float | None = None) -> list[Any]:
+            ready: list[Any] = []
+            seen = set()
+            while len(ready) < len(conns):
+                batch = real_wait([c for c in conns if id(c) not in seen], timeout=timeout)
+                for c in batch:
+                    if id(c) not in seen:
+                        seen.add(id(c))
+                        ready.append(c)
+                if ready and len(ready) == len(conns):
+                    break
+            return ready
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            coord = ParallelRolloutCoordinator(
+                ports=[8301, 8302],
+                trainer=trainer,
+                total_episodes=4,
+                rollout_steps=6,
+                max_concurrent=2,
+                opponent="heuristic",
+                save_path=Path(tmpdir) / "batch.pt",
+                selfplay_chunk=2,
+                entropy_start=0.05,
+                entropy_end=0.01,
+                kl_ref_start=0.04,
+                kl_ref_end=0.02,
+                log_interval=4,
+                worker_target=_mock_spawn_worker,
+                seed=7,
+            )
+            orig_run_update = coord._run_update
+
+            def spy_run_update() -> dict[str, float]:
+                update_buffer_sizes.append(len(coord.buffer))
+                return orig_run_update()
+
+            out_buf = io.StringIO()
+            with (
+                patch("poke_harness.training.parallel_rollout.wait", side_effect=synchronized_wait),
+                patch.object(coord, "_run_update", side_effect=spy_run_update),
+                redirect_stdout(out_buf),
+            ):
+                summary = coord.run()
+
+        self.assertEqual(summary["episodes_finished"], 4)
+        # First wait() batch drains both worker 0 (2 eps = 6 steps >= rollout_steps=6)
+        # and worker 1 (1 ep = 3 steps) before running a single update on all 9 steps;
+        # the remaining 1 ep (3 steps) is flushed at the end.
+        self.assertEqual(update_buffer_sizes, [9, 3])
+        self.assertEqual(coord.updates_completed, 2)
+        self.assertAlmostEqual(trainer.config.entropy_coef, 0.01, places=6)
+        self.assertAlmostEqual(trainer.config.kl_ref_coef, 0.02, places=6)
+        logs = out_buf.getvalue()
+        self.assertIn("kl_ref=", logs)
+        self.assertIn("ent_c=", logs)
+
 
 if __name__ == "__main__":
     unittest.main()

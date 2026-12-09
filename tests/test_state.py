@@ -625,16 +625,16 @@ class TestExtractBattleState(unittest.TestCase):
             max_team_size=6,
         )
         clean_state = extract_battle_state(battle_clean)
-        # Body Slam with burn + Reflect must be much weaker than clean Body Slam
+        # Burn + Reflect reduces Body Slam expected damage significantly, while Tauros
+        # (base Spe 110 -> 255/256 crit rate on Slash) ignores Burn + Reflect on crits.
         self.assertLess(
             state.my_moves[0].expected_damage,
-            clean_state.my_moves[0].expected_damage * 0.35,
+            clean_state.my_moves[0].expected_damage * 0.6,
         )
-        # Slash ignores Reflect (only affected by burn: ~0.5x)
         self.assertAlmostEqual(
             state.my_moves[1].expected_damage,
-            clean_state.my_moves[1].expected_damage * 0.5,
-            delta=0.03,
+            clean_state.my_moves[1].expected_damage,
+            delta=0.01,
         )
 
         # Opponent threat: Chansey has icebeam, softboiled, thunderwave (< 4 moves -> also conservative STAB)
@@ -865,6 +865,139 @@ class TestBattleHistoryTrackerAndV4State(unittest.TestCase):
             extract_battle_state(b, tracker=small_tracker)
         self.assertEqual(len(small_tracker), 2)
         cleanup_battle_history("non-existent-tag")
+
+    def test_gen1_exact_crit_physics_speed_boosts_burn_screens_and_explosion(self) -> None:
+        from poke_harness.core.gen1_physics import estimate_move_damage_core, estimate_move_damage_from_pokemon
+
+        slash = Move("slash", gen=1)
+        bodyslam = Move("bodyslam", gen=1)
+        explosion = Move("explosion", gen=1)
+        seismictoss = Move("seismictoss", gen=1)
+
+        chansey = _make_gen1_pokemon("chansey", hp="100/100", active=True, level=80)
+        def_max_hp = est_max_hp(chansey.base_stats["hp"], 80)
+
+        # 1. Speed scaling on regular move: Electrode (140 spe) > Tauros (110 spe) > Snorlax (30 spe)
+        electrode = _make_gen1_pokemon("electrode", hp="100/100", active=True, level=80)
+        dmg_fast = estimate_move_damage_core(
+            bodyslam,
+            electrode,
+            chansey,
+            attacker_level=80,
+            attacker_base_atk=100,
+            attacker_base_spa=100,
+            attacker_boosts={},
+            attacker_status=None,
+            defender_level=80,
+            defender_base_hp=chansey.base_stats["hp"],
+            defender_base_def=chansey.base_stats["def"],
+            defender_base_spd=chansey.base_stats["spd"],
+            defender_boosts={},
+            defender_hp_fraction=1.0,
+            defender_has_reflect=False,
+            defender_has_light_screen=False,
+            attacker_base_speed=140,
+        )
+        dmg_slow = estimate_move_damage_core(
+            bodyslam,
+            electrode,
+            chansey,
+            attacker_level=80,
+            attacker_base_atk=100,
+            attacker_base_spa=100,
+            attacker_boosts={},
+            attacker_status=None,
+            defender_level=80,
+            defender_base_hp=chansey.base_stats["hp"],
+            defender_base_def=chansey.base_stats["def"],
+            defender_base_spd=chansey.base_stats["spd"],
+            defender_boosts={},
+            defender_hp_fraction=1.0,
+            defender_has_reflect=False,
+            defender_has_light_screen=False,
+            attacker_base_speed=30,
+        )
+        self.assertGreater(dmg_fast, dmg_slow)
+
+        # Exact weighted formula verification for Snorlax (spe=30 -> base_t=15 -> p=15/256)
+        unboosted_atk = est_stat(100, 80)
+        unboosted_def = est_stat(chansey.base_stats["def"], 80)
+        norm_raw = (((2.0 * 80 / 5.0 + 2.0) * 85.0 * (unboosted_atk / unboosted_def)) / 50.0 + 2.0)
+        crit_raw = (((2.0 * 160 / 5.0 + 2.0) * 85.0 * (unboosted_atk / unboosted_def)) / 50.0 + 2.0)
+        p_slow = 15.0 / 256.0
+        expected_slow = ((1.0 - p_slow) * norm_raw + p_slow * crit_raw) / def_max_hp
+        self.assertAlmostEqual(dmg_slow, expected_slow, places=6)
+
+        # 2. Fast Slash (spe=110 -> base_t=55 -> crit_prob = 255/256):
+        # Crits ignore BOTH attacker +6 boost AND defender +6 boost AND Burn AND Reflect!
+        tauros_boosted = _make_gen1_pokemon(
+            "tauros", move_ids=["slash"], hp="100/100", active=True, status=Status.BRN, level=80
+        )
+        tauros_boosted._boosts["atk"] = 6
+        chansey_boosted = _make_gen1_pokemon("chansey", hp="100/100", active=True, level=80)
+        chansey_boosted._boosts["def"] = 6
+        chansey_boosted._effects = {Effect.REFLECT: 1}
+
+        tauros_clean = _make_gen1_pokemon(
+            "tauros", move_ids=["slash"], hp="100/100", active=True, level=80
+        )
+        slash_boosted_burned = estimate_move_damage_from_pokemon(
+            slash, tauros_boosted, chansey_boosted
+        )
+        slash_clean = estimate_move_damage_from_pokemon(slash, tauros_clean, chansey)
+        # Because 255/256 crits ignore +6/+6/BRN/Reflect, boosted+burned+reflect is within 1% of clean!
+        self.assertAlmostEqual(slash_boosted_burned, slash_clean, delta=0.01)
+
+        # Compare against slow Parasect (spe=30 -> base_t=15 -> high-crit p=120/256, normal p=136/256):
+        # On normal hits (136/256), attacker +6 vs unboosted def boosts normal_dmg substantially.
+        parasect_atk6 = _make_gen1_pokemon("parasect", move_ids=["slash"], active=True, level=80)
+        parasect_atk6._boosts["atk"] = 6
+        parasect_clean = _make_gen1_pokemon("parasect", move_ids=["slash"], active=True, level=80)
+        self.assertGreater(
+            estimate_move_damage_from_pokemon(slash, parasect_atk6, chansey),
+            estimate_move_damage_from_pokemon(slash, parasect_clean, chansey) * 1.3,
+        )
+
+        # 3. Explosion still halves unboosted_def on crit
+        golem = _make_gen1_pokemon("golem", move_ids=["explosion"], active=True, level=80)
+        snorlax_def = _make_gen1_pokemon("snorlax", hp="100/100", active=True, level=80)
+        snorlax_max_hp = est_max_hp(snorlax_def.base_stats["hp"], 80)
+        exp_atk = est_stat(golem.base_stats["atk"], 80)
+        exp_def_half = est_stat(snorlax_def.base_stats["def"], 80) * 0.5
+        exp_p = (golem.base_stats["spe"] // 2) / 256.0
+        exp_norm = ((2.0 * 80 / 5.0 + 2.0) * 170.0 * (exp_atk / exp_def_half) / 50.0 + 2.0)
+        exp_crit = ((2.0 * 160 / 5.0 + 2.0) * 170.0 * (exp_atk / exp_def_half) / 50.0 + 2.0)
+        expected_exp = min(1.0, ((1.0 - exp_p) * exp_norm + exp_p * exp_crit) / snorlax_max_hp)
+        self.assertAlmostEqual(
+            estimate_move_damage_from_pokemon(explosion, golem, snorlax_def),
+            expected_exp,
+            places=6,
+        )
+
+        # 4. Fixed-damage moves ignore attacker_base_speed / crits
+        self.assertAlmostEqual(
+            estimate_move_damage_core(
+                seismictoss,
+                electrode,
+                chansey,
+                attacker_level=80,
+                attacker_base_atk=100,
+                attacker_base_spa=100,
+                attacker_boosts={},
+                attacker_status=None,
+                defender_level=80,
+                defender_base_hp=chansey.base_stats["hp"],
+                defender_base_def=chansey.base_stats["def"],
+                defender_base_spd=chansey.base_stats["spd"],
+                defender_boosts={},
+                defender_hp_fraction=1.0,
+                defender_has_reflect=False,
+                defender_has_light_screen=False,
+                attacker_base_speed=200,
+            ),
+            80.0 / def_max_hp,
+            places=6,
+        )
 
 
 if __name__ == "__main__":

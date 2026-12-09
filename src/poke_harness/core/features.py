@@ -145,7 +145,13 @@ _CATEGORY_INDEX: dict[str, int] = {cat: idx for idx, cat in enumerate(CATEGORY_O
 
 
 def _clip01(value: float) -> float:
-    return float(np.clip(value, 0.0, 1.0))
+    v = float(value)
+    return 0.0 if v <= 0.0 else (1.0 if v >= 1.0 else v)
+
+
+def _clip_boost(value: float) -> float:
+    v = float(value)
+    return -6.0 if v <= -6.0 else (6.0 if v >= 6.0 else v)
 
 
 def _encode_active(pokemon: ActivePokemonState, out: np.ndarray, offset: int) -> None:
@@ -163,7 +169,7 @@ def _encode_active(pokemon: ActivePokemonState, out: np.ndarray, offset: int) ->
     boosts_offset = offset + 2 + len(STATUS_ORDER)
     for idx, stat in enumerate(BOOST_ORDER):
         raw_boost = float(pokemon.boosts.get(stat, 0))
-        clipped_boost = float(np.clip(raw_boost, -6.0, 6.0))
+        clipped_boost = _clip_boost(raw_boost)
         out[boosts_offset + idx] = (clipped_boost + 6.0) / 12.0
 
     base_stats_offset = boosts_offset + len(BOOST_ORDER)

@@ -49,7 +49,7 @@ class NNHarnessPlayer(HarnessPlayer):
         obs_tensor = torch.as_tensor(obs, dtype=torch.float32, device=self.device).unsqueeze(0)
         mask_tensor = torch.as_tensor(action_mask, dtype=torch.bool, device=self.device).unsqueeze(0)
 
-        with torch.no_grad():
+        with torch.inference_mode():
             action_t, _, _ = self.model.act(
                 obs_tensor,
                 mask_tensor,

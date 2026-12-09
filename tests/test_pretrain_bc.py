@@ -3,12 +3,19 @@ from __future__ import annotations
 import importlib.util
 import logging
 import math
+import multiprocessing as mp
 import sys
 import unittest
+from multiprocessing.connection import Connection
 from pathlib import Path
+from typing import Any
 
+import numpy as np
 import torch
 import torch.nn.functional as F
+
+from poke_harness.core.actions import ACTION_SPACE_SIZE
+from poke_harness.core.features import FEATURE_DIM, PRIV_DIM
 from poke_env.battle import Battle, Move, Pokemon
 from poke_env.player import Player
 from poke_env.player.battle_order import DefaultBattleOrder
@@ -22,6 +29,49 @@ def _load_pretrain_bc_module():
     sys.modules["pretrain_bc_script"] = module
     spec.loader.exec_module(module)
     return module
+
+
+def _mock_bc_worker(
+    worker_id: int,
+    port: int,
+    res_conn: Connection,
+    config: dict[str, Any],
+) -> None:
+    """Top-level picklable mock worker for multi-shard BC collection tests."""
+    del port
+    n_eps = int(config["episodes"])
+    is_distill = str(config["teacher"]) != "heuristic"
+    rng = np.random.default_rng(500 + worker_id)
+
+    steps_per_ep = 3
+    n_steps = n_eps * steps_per_ep
+    obs = rng.random((n_steps, FEATURE_DIM), dtype=np.float32)
+    priv_obs = rng.random((n_steps, PRIV_DIM), dtype=np.float32)
+    masks = np.zeros((n_steps, ACTION_SPACE_SIZE), dtype=bool)
+    masks[:, :4] = True
+    targets = np.full((n_steps,), worker_id % 4, dtype=np.int64)
+    if is_distill:
+        teacher_probs = np.zeros((n_steps, ACTION_SPACE_SIZE), dtype=np.float32)
+        teacher_probs[:, :4] = 0.25
+    else:
+        teacher_probs = np.empty((0, ACTION_SPACE_SIZE), dtype=np.float32)
+    returns = np.full((n_steps,), float(worker_id + 1), dtype=np.float32)
+    episode_lengths = np.full((n_eps,), steps_per_ep, dtype=np.int64)
+
+    res_conn.send(
+        (
+            "ok",
+            {
+                "obs": obs,
+                "priv_obs": priv_obs,
+                "masks": masks,
+                "targets": targets,
+                "teacher_probs": teacher_probs,
+                "returns": returns,
+                "episode_lengths": episode_lengths,
+            },
+        )
+    )
 
 
 class PretrainBCTests(unittest.TestCase):
@@ -286,6 +336,77 @@ class PretrainBCTests(unittest.TestCase):
         self.assertEqual(probs.shape, (9,))
         self.assertAlmostEqual(float(probs[mask].sum()), 1.0, places=5)
         self.assertTrue(np.all(probs[~mask] == 0.0))
+
+    def test_parse_showdown_ports_and_aggregate_split(self) -> None:
+        args = self.pretrain_bc.parse_args(["--showdown-ports", "8001,8002,8003,8004"])
+        self.assertEqual(args.showdown_ports, "8001,8002,8003,8004")
+        self.assertEqual(self.pretrain_bc._resolve_ports(args), [8001, 8002, 8003, 8004])
+
+        port_override = self.pretrain_bc.parse_args(["--port", "8009"])
+        self.assertEqual(self.pretrain_bc._resolve_ports(port_override), [8009])
+
+        for bad in (
+            ["--showdown-ports", ""],
+            ["--showdown-ports", "8001,8001"],
+            ["--showdown-ports", "bad"],
+        ):
+            with self.assertRaises(SystemExit):
+                self.pretrain_bc.parse_args(bad)
+
+        # Test aggregation & episode-preserving train/val split (distill mode)
+        p0 = {
+            "obs": np.ones((4, FEATURE_DIM), dtype=np.float32),
+            "priv_obs": np.ones((4, PRIV_DIM), dtype=np.float32),
+            "masks": np.ones((4, ACTION_SPACE_SIZE), dtype=bool),
+            "targets": np.zeros((4,), dtype=np.int64),
+            "teacher_probs": np.full((4, ACTION_SPACE_SIZE), 1.0 / ACTION_SPACE_SIZE, dtype=np.float32),
+            "returns": np.array([1.0, 1.0, -1.0, -1.0], dtype=np.float32),
+            "episode_lengths": np.array([2, 2], dtype=np.int64),
+        }
+        p1 = {
+            "obs": np.zeros((3, FEATURE_DIM), dtype=np.float32),
+            "priv_obs": np.zeros((3, PRIV_DIM), dtype=np.float32),
+            "masks": np.ones((3, ACTION_SPACE_SIZE), dtype=bool),
+            "targets": np.ones((3,), dtype=np.int64),
+            "teacher_probs": np.full((3, ACTION_SPACE_SIZE), 1.0 / ACTION_SPACE_SIZE, dtype=np.float32),
+            "returns": np.array([0.5, 0.5, 0.5], dtype=np.float32),
+            "episode_lengths": np.array([3], dtype=np.int64),
+        }
+        agg = self.pretrain_bc.aggregate_shard_payloads([p0, p1], is_distill=True)
+        self.assertEqual(agg["obs"].shape, (7, FEATURE_DIM))
+        self.assertEqual(agg["teacher_probs"].shape, (7, ACTION_SPACE_SIZE))
+        self.assertEqual(agg["episode_lengths"].tolist(), [2, 2, 3])
+
+        train_t, val_t, n_tr_ep, n_val_ep = self.pretrain_bc._split_payload_train_val(
+            agg, val_split=0.33, seed=42, is_distill=True
+        )
+        self.assertEqual(n_tr_ep + n_val_ep, 3)
+        self.assertEqual(train_t[0].shape[0] + val_t[0].shape[0], 7)
+        self.assertEqual(train_t[3].dtype, torch.float32)
+
+    def test_collect_episodes_multi_shard_spawn_with_mock_worker(self) -> None:
+        args = self.pretrain_bc.parse_args(
+            [
+                "--episodes",
+                "10",
+                "--showdown-ports",
+                "8101,8102,8103",
+                "--teacher",
+                "nn:models/fake.pt",
+            ]
+        )
+        payload = self.pretrain_bc.collect_episodes_multi_shard(
+            args, [8101, 8102, 8103], worker_target=_mock_bc_worker
+        )
+        # 10 episodes split across 3 workers (4 + 3 + 3), 3 steps each = 30 transitions
+        self.assertEqual(payload["episode_lengths"].tolist(), [3] * 10)
+        self.assertEqual(payload["obs"].shape, (30, FEATURE_DIM))
+        self.assertEqual(payload["priv_obs"].shape, (30, PRIV_DIM))
+        self.assertEqual(payload["masks"].shape, (30, ACTION_SPACE_SIZE))
+        self.assertEqual(payload["targets"].shape, (30,))
+        self.assertEqual(payload["teacher_probs"].shape, (30, ACTION_SPACE_SIZE))
+        self.assertEqual(payload["returns"].shape, (30,))
+        self.assertEqual(mp.active_children(), [])
 
 
 if __name__ == "__main__":

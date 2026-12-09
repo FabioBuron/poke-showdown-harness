@@ -195,7 +195,7 @@ class SelfPlayPoolPlayer(Player):
         if not mask.any():
             return self.choose_random_move(battle)
 
-        with torch.no_grad():
+        with torch.inference_mode():
             obs_t = torch.as_tensor(
                 obs, dtype=torch.float32, device=self.device
             ).unsqueeze(0)

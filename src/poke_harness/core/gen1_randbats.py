@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Set as AbstractSet
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -115,46 +116,49 @@ def _prob_any(
     )
 
 
+@lru_cache(maxsize=4096)
+def _compute_bench_threat_beliefs_cached(
+    species_norm: str,
+    revealed_frozen: frozenset[str],
+) -> tuple[float, ...]:
+    """Memoized 6-tuple of legal move-threat probabilities for normalized inputs."""
+    full_pool = _SPECIES_MOVE_POOLS.get(species_norm, frozenset())
+    if not full_pool:
+        return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+    remaining_slots = max(0, 4 - len(revealed_frozen))
+    unrevealed_pool = full_pool - revealed_frozen
+
+    p_sleep = _prob_any(revealed_frozen, unrevealed_pool, remaining_slots, SLEEP_MOVES)
+    p_primary_para = _prob_any(
+        revealed_frozen, unrevealed_pool, remaining_slots, PRIMARY_PARA_MOVES
+    )
+    p_bodyslam = _prob_any(
+        revealed_frozen, unrevealed_pool, remaining_slots, SECONDARY_PARA_MOVES
+    )
+    p_para = min(1.0, max(0.0, 1.0 - (1.0 - p_primary_para) * (1.0 - 0.30 * p_bodyslam)))
+    p_explosion = _prob_any(
+        revealed_frozen, unrevealed_pool, remaining_slots, EXPLOSION_MOVES
+    )
+    p_recovery = _prob_any(
+        revealed_frozen, unrevealed_pool, remaining_slots, RECOVERY_MOVES
+    )
+    p_setup = _prob_any(revealed_frozen, unrevealed_pool, remaining_slots, SETUP_MOVES)
+    p_freeze_ice = _prob_any(
+        revealed_frozen, unrevealed_pool, remaining_slots, FREEZE_ICE_MOVES
+    )
+    return (p_sleep, p_para, p_explosion, p_recovery, p_setup, p_freeze_ice)
+
+
 def compute_bench_threat_beliefs(
     species: str,
     revealed_moves: AbstractSet[str],
 ) -> dict[str, float]:
     """Compute the 6 legal move-threat probabilities for an opponent Pokémon."""
-    full_pool = get_species_move_pool(species)
-    if not full_pool:
-        return {key: 0.0 for key in BENCH_BELIEF_KEYS}
-
-    revealed_norm = {normalize_id(m) for m in revealed_moves if m}
-    remaining_slots = max(0, 4 - len(revealed_norm))
-    unrevealed_pool = full_pool - revealed_norm
-
-    p_sleep = _prob_any(revealed_norm, unrevealed_pool, remaining_slots, SLEEP_MOVES)
-    p_primary_para = _prob_any(
-        revealed_norm, unrevealed_pool, remaining_slots, PRIMARY_PARA_MOVES
-    )
-    p_bodyslam = _prob_any(
-        revealed_norm, unrevealed_pool, remaining_slots, SECONDARY_PARA_MOVES
-    )
-    p_para = min(1.0, max(0.0, 1.0 - (1.0 - p_primary_para) * (1.0 - 0.30 * p_bodyslam)))
-    p_explosion = _prob_any(
-        revealed_norm, unrevealed_pool, remaining_slots, EXPLOSION_MOVES
-    )
-    p_recovery = _prob_any(
-        revealed_norm, unrevealed_pool, remaining_slots, RECOVERY_MOVES
-    )
-    p_setup = _prob_any(revealed_norm, unrevealed_pool, remaining_slots, SETUP_MOVES)
-    p_freeze_ice = _prob_any(
-        revealed_norm, unrevealed_pool, remaining_slots, FREEZE_ICE_MOVES
-    )
-
-    return {
-        "prob_sleep": p_sleep,
-        "prob_para": p_para,
-        "prob_explosion": p_explosion,
-        "prob_recovery": p_recovery,
-        "prob_setup": p_setup,
-        "prob_freeze_ice": p_freeze_ice,
-    }
+    species_norm = normalize_id(species)
+    revealed_frozen = frozenset(normalize_id(m) for m in revealed_moves if m)
+    probs = _compute_bench_threat_beliefs_cached(species_norm, revealed_frozen)
+    return dict(zip(BENCH_BELIEF_KEYS, probs))
 
 
 def compute_belief_features(

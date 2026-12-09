@@ -65,6 +65,7 @@ def estimate_move_damage_core(
     defender_hp_fraction: float,
     defender_has_reflect: bool,
     defender_has_light_screen: bool,
+    attacker_base_speed: int | None = None,
 ) -> float:
     """Estimate Gen 1 move damage as a clipped fraction in [0.0, 1.0] of defender max HP."""
     move_id = move.id.lower()
@@ -91,7 +92,19 @@ def estimate_move_damage_core(
     elif move_id == "superfang":
         expected_damage = 0.5 * max(0.0, float(defender_hp_fraction))
     elif move.base_power > 0:
+        if attacker_base_speed is None:
+            atk_stats = getattr(attacker_poke, "base_stats", None) or {}
+            resolved_base_speed = int(atk_stats.get("spe", 80))
+        else:
+            resolved_base_speed = int(attacker_base_speed)
+        base_t = max(1, resolved_base_speed // 2)
         is_high_crit = move_id in HIGH_CRIT_MOVES
+        crit_prob = (
+            min(255, base_t * 8) / 256.0
+            if is_high_crit
+            else min(255, base_t) / 256.0
+        )
+
         is_self_ko = move_id in {"explosion", "selfdestruct"} or bool(
             getattr(move, "self_destruct", None)
         )
@@ -100,46 +113,45 @@ def estimate_move_damage_core(
             and move.type in [t for t in attacker_poke.types if t is not None]
         )
         if category_name == "physical":
-            atk_eff = est_stat(attacker_base_atk, attacker_level) * boost_multiplier(
-                attacker_boosts.get("atk", 0)
-            )
+            unboosted_atk = est_stat(attacker_base_atk, attacker_level)
+            atk_eff = unboosted_atk * boost_multiplier(attacker_boosts.get("atk", 0))
             if (attacker_status or "").strip().upper() == "BRN":
                 atk_eff *= 0.5
-            def_base = est_stat(defender_base_def, defender_level)
-            if is_high_crit:
-                def_eff = def_base
-            else:
-                def_eff = def_base * boost_multiplier(defender_boosts.get("def", 0))
-                if defender_has_reflect:
-                    def_eff *= 2.0
+            unboosted_def = est_stat(defender_base_def, defender_level)
+            def_eff = unboosted_def * boost_multiplier(defender_boosts.get("def", 0))
+            if defender_has_reflect:
+                def_eff *= 2.0
             if is_self_ko:
                 def_eff = max(def_eff * 0.5, 1.0)
+                unboosted_def = max(unboosted_def * 0.5, 1.0)
         else:
-            atk_eff = est_stat(attacker_base_spa, attacker_level) * boost_multiplier(
-                attacker_boosts.get("spa", 0)
-            )
-            def_base = est_stat(defender_base_spd, defender_level)
-            if is_high_crit:
-                def_eff = def_base
-            else:
-                def_eff = def_base * boost_multiplier(defender_boosts.get("spd", 0))
-                if defender_has_light_screen:
-                    def_eff *= 2.0
+            unboosted_atk = est_stat(attacker_base_spa, attacker_level)
+            atk_eff = unboosted_atk * boost_multiplier(attacker_boosts.get("spa", 0))
+            unboosted_def = est_stat(defender_base_spd, defender_level)
+            def_eff = unboosted_def * boost_multiplier(defender_boosts.get("spd", 0))
+            if defender_has_light_screen:
+                def_eff *= 2.0
 
         lvl = float(attacker_level)
+        bp = float(move.base_power)
         stab = 1.5 if is_stab else 1.0
-        crit_mult = 1.8 if is_high_crit else 1.0
-        raw_dmg = (
+        normal_raw = (
+            (((2.0 * lvl / 5.0 + 2.0) * bp * (atk_eff / max(def_eff, 1.0))) / 50.0 + 2.0)
+            * stab
+            * type_multiplier
+        )
+        crit_raw = (
             (
-                ((2.0 * lvl / 5.0 + 2.0) * float(move.base_power) * (atk_eff / max(def_eff, 1.0)))
+                ((2.0 * (2.0 * lvl) / 5.0 + 2.0) * bp * (unboosted_atk / max(unboosted_def, 1.0)))
                 / 50.0
                 + 2.0
             )
             * stab
             * type_multiplier
-            * crit_mult
         )
-        expected_damage = raw_dmg / def_max_hp
+        normal_dmg = normal_raw / def_max_hp
+        crit_dmg = crit_raw / def_max_hp
+        expected_damage = (1.0 - crit_prob) * normal_dmg + crit_prob * crit_dmg
     else:
         expected_damage = 0.0
 
@@ -190,4 +202,5 @@ def estimate_move_damage_from_pokemon(
         defender_hp_fraction=float(getattr(defender_poke, "current_hp_fraction", 1.0)),
         defender_has_reflect=has_reflect,
         defender_has_light_screen=has_light_screen,
+        attacker_base_speed=int(atk_stats.get("spe", 80)),
     )

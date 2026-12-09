@@ -120,6 +120,25 @@ class PPOConfig:
     entropy_coef: float = 0.01
     max_grad_norm: float = 0.5
     shaping_weight: float = 1.0
+    value_loss_type: str = "mse"
+    value_clip_eps: float = 0.0
+    kl_ref_coef: float = 0.0
+    target_kl: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.value_loss_type not in ("mse", "huber"):
+            raise ValueError(
+                f"Unsupported value_loss_type={self.value_loss_type!r}; "
+                "expected 'mse' or 'huber'."
+            )
+        if self.value_clip_eps < 0.0:
+            raise ValueError(
+                f"value_clip_eps must be >= 0.0, got {self.value_clip_eps}"
+            )
+        if self.kl_ref_coef < 0.0:
+            raise ValueError(f"kl_ref_coef must be >= 0.0, got {self.kl_ref_coef}")
+        if self.target_kl < 0.0:
+            raise ValueError(f"target_kl must be >= 0.0, got {self.target_kl}")
 
 
 @dataclass
@@ -133,6 +152,7 @@ class RolloutBatch:
     returns: torch.Tensor
     advantages: torch.Tensor
     priv_obs: torch.Tensor | None = None
+    old_values: torch.Tensor | None = None
 
 
 class RolloutBuffer:
@@ -254,6 +274,7 @@ class RolloutBuffer:
         masks_arr = np.stack(self._masks).astype(bool, copy=False)
         actions_arr = np.asarray(self._actions, dtype=np.int64)
         log_probs_arr = np.asarray(self._log_probs, dtype=np.float32)
+        values_arr = np.asarray(self._values, dtype=np.float32)
 
         indices = np.random.permutation(n)
         for start in range(0, n, batch_size):
@@ -274,7 +295,16 @@ class RolloutBuffer:
                     if priv_arr is not None
                     else None
                 ),
+                old_values=torch.as_tensor(values_arr[batch_idx], dtype=torch.float32),
             )
+
+
+def _elementwise_value_loss(
+    pred: torch.Tensor, target: torch.Tensor, loss_type: str
+) -> torch.Tensor:
+    if loss_type == "huber":
+        return F.huber_loss(pred, target, reduction="none", delta=0.5)
+    return (pred - target).pow(2)
 
 
 class PPOTrainer:
@@ -285,10 +315,22 @@ class PPOTrainer:
         model: PolicyNet,
         config: PPOConfig | None = None,
         device: str = "cpu",
+        ref_model: PolicyNet | None = None,
     ) -> None:
         self.config = config or PPOConfig()
         self.device = torch.device(device)
         self.model = model.to(self.device)
+        if ref_model is not None:
+            if ref_model is model:
+                raise ValueError(
+                    "ref_model must be a separate frozen model instance, not model itself."
+                )
+            self.ref_model: PolicyNet | None = ref_model.to(self.device)
+            self.ref_model.eval()
+            for param in self.ref_model.parameters():
+                param.requires_grad_(False)
+        else:
+            self.ref_model = None
         self.optimizer = torch.optim.Adam(
             self.model.parameters(),
             lr=self.config.lr,
@@ -303,6 +345,8 @@ class PPOTrainer:
                 "value_loss": 0.0,
                 "entropy": 0.0,
                 "total_loss": 0.0,
+                "kl_ref": 0.0,
+                "approx_kl": 0.0,
             }
 
         if buffer.returns is None or buffer.advantages is None:
@@ -317,11 +361,17 @@ class PPOTrainer:
         value_losses: list[float] = []
         entropies: list[float] = []
         total_losses: list[float] = []
+        kl_ref_losses: list[float] = []
+        approx_kls: list[float] = []
+
+        use_kl_ref = self.ref_model is not None and self.config.kl_ref_coef > 0.0
 
         for _ in range(self.config.epochs):
+            epoch_approx_kls: list[float] = []
             for batch in buffer.iter_minibatches(self.config.batch_size):
                 obs = batch.obs.to(self.device)
                 masks = batch.masks.to(self.device)
+                bool_masks = masks.to(dtype=torch.bool)
                 actions = batch.actions.to(self.device)
                 old_log_probs = batch.old_log_probs.to(self.device)
                 returns = batch.returns.to(self.device)
@@ -332,10 +382,28 @@ class PPOTrainer:
                     else None
                 )
 
-                log_probs, entropy, values = self.model.evaluate_actions(
-                    obs, masks, actions, privileged_x=privileged_x
-                )
-                ratio = torch.exp(log_probs - old_log_probs)
+                if use_kl_ref:
+                    logits, values = self.model(obs, privileged_x=privileged_x)
+                    if not bool_masks.any(dim=-1).all():
+                        raise ValueError(
+                            "action_mask must contain at least one legal (True) action per row"
+                        )
+                    masked_logits = logits.masked_fill(~bool_masks, -1e9)
+                    all_log_probs = F.log_softmax(masked_logits, dim=-1)
+                    log_probs = all_log_probs.gather(-1, actions.unsqueeze(-1)).squeeze(-1)
+                    probs = torch.exp(all_log_probs)
+                    entropy = -torch.where(
+                        bool_masks,
+                        probs * all_log_probs,
+                        torch.zeros_like(all_log_probs),
+                    ).sum(dim=-1)
+                else:
+                    log_probs, entropy, values = self.model.evaluate_actions(
+                        obs, masks, actions, privileged_x=privileged_x
+                    )
+
+                log_ratio = log_probs - old_log_probs
+                ratio = torch.exp(log_ratio)
                 surr1 = ratio * advantages
                 surr2 = (
                     torch.clamp(
@@ -345,20 +413,57 @@ class PPOTrainer:
                     )
                     * advantages
                 )
-                decision_mask = masks.sum(dim=-1) > 1.5
+                decision_mask = bool_masks.sum(dim=-1) > 1.5
                 has_decisions = bool(decision_mask.any().item())
+                zero = torch.zeros((), device=self.device, dtype=values.dtype)
                 if has_decisions:
                     policy_loss = -torch.min(surr1, surr2)[decision_mask].mean()
                     entropy_mean = entropy[decision_mask].mean()
+                    approx_kl_t = ((ratio - 1.0) - log_ratio)[decision_mask].mean()
                 else:
-                    zero = torch.zeros((), device=self.device, dtype=values.dtype)
                     policy_loss = zero
                     entropy_mean = zero
-                value_loss = F.mse_loss(values, returns)
+                    approx_kl_t = zero
+
+                if use_kl_ref:
+                    assert self.ref_model is not None
+                    with torch.inference_mode():
+                        ref_logits, _ = self.ref_model(obs)
+                        ref_masked_logits = ref_logits.masked_fill(~bool_masks, -1e9)
+                        ref_log_probs = F.log_softmax(ref_masked_logits, dim=-1)
+                    kl_per_sample = torch.where(
+                        bool_masks,
+                        probs * (all_log_probs - ref_log_probs),
+                        torch.zeros_like(all_log_probs),
+                    ).sum(dim=-1)
+                    kl_ref_loss = (
+                        kl_per_sample[decision_mask].mean() if has_decisions else zero
+                    )
+                else:
+                    kl_ref_loss = zero
+
+                v_loss_unclipped = _elementwise_value_loss(
+                    values, returns, self.config.value_loss_type
+                )
+                if self.config.value_clip_eps > 0.0 and batch.old_values is not None:
+                    old_values = batch.old_values.to(self.device)
+                    values_clipped = old_values + torch.clamp(
+                        values - old_values,
+                        -self.config.value_clip_eps,
+                        self.config.value_clip_eps,
+                    )
+                    v_loss_clipped = _elementwise_value_loss(
+                        values_clipped, returns, self.config.value_loss_type
+                    )
+                    value_loss = torch.max(v_loss_unclipped, v_loss_clipped).mean()
+                else:
+                    value_loss = v_loss_unclipped.mean()
+
                 total_loss = (
                     policy_loss
                     + self.config.value_coef * value_loss
                     - self.config.entropy_coef * entropy_mean
+                    + self.config.kl_ref_coef * kl_ref_loss
                 )
 
                 self.optimizer.zero_grad()
@@ -371,12 +476,26 @@ class PPOTrainer:
                 if has_decisions:
                     policy_losses.append(float(policy_loss.item()))
                     entropies.append(float(entropy_mean.item()))
+                    approx_kl_val = float(approx_kl_t.item())
+                    approx_kls.append(approx_kl_val)
+                    epoch_approx_kls.append(approx_kl_val)
+                    if use_kl_ref:
+                        kl_ref_losses.append(float(kl_ref_loss.item()))
                 value_losses.append(float(value_loss.item()))
                 total_losses.append(float(total_loss.item()))
+
+            if (
+                self.config.target_kl > 0.0
+                and epoch_approx_kls
+                and float(np.mean(epoch_approx_kls)) > 1.5 * self.config.target_kl
+            ):
+                break
 
         return {
             "policy_loss": float(np.mean(policy_losses)) if policy_losses else 0.0,
             "value_loss": float(np.mean(value_losses)),
             "entropy": float(np.mean(entropies)) if entropies else 0.0,
             "total_loss": float(np.mean(total_losses)),
+            "kl_ref": float(np.mean(kl_ref_losses)) if kl_ref_losses else 0.0,
+            "approx_kl": float(np.mean(approx_kls)) if approx_kls else 0.0,
         }
