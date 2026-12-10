@@ -965,3 +965,44 @@ class TestLLMHarnessPlayer(unittest.TestCase):
             self.assertNotIn("nvapi-secret-value", sanitized)
             self.assertNotIn("gsk_secret_value", sanitized)
             self.assertIn("***", sanitized)
+
+    def test_zai_provider_resolution_and_secret_masking(self) -> None:
+        from pydantic_ai.models.openai import OpenAIChatModel
+
+        with patch.dict("os.environ", {}, clear=True):
+            with self.assertRaises(ValueError):
+                LLMHarnessPlayer(
+                    agent_name="zai-missing-key",
+                    metrics_store=self.store,
+                    model_name="zai:glm-4.5-flash",
+                    start_listening=False,
+                )
+
+        with patch.dict(
+            "os.environ",
+            {"ZAI_API_KEY": "zai-secret-value", "CEREBRAS_API_KEY": "csk-secret-value"},
+            clear=True,
+        ):
+            zai_player = LLMHarnessPlayer(
+                agent_name="zai-test",
+                metrics_store=self.store,
+                model_name="zai:glm-4.5-flash",
+                start_listening=False,
+            )
+            self.addCleanup(zai_player.close)
+            self.assertIsInstance(zai_player.agent.model, OpenAIChatModel)
+            self.assertEqual(zai_player.agent.model.model_name, "glm-4.5-flash")
+            self.assertTrue(
+                zai_player.agent.model.base_url.rstrip("/").endswith("/api/paas/v4")
+            )
+            self.assertEqual(
+                (zai_player.agent.model_settings or {}).get("extra_body"),
+                {"thinking": {"type": "disabled"}},
+            )
+
+            sanitized = _sanitize_error(
+                RuntimeError("boom zai-secret-value and csk-secret-value failed")
+            )
+            self.assertNotIn("zai-secret-value", sanitized)
+            self.assertNotIn("csk-secret-value", sanitized)
+            self.assertIn("***", sanitized)

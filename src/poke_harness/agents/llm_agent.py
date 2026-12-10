@@ -40,6 +40,8 @@ def _sanitize_error(exc: BaseException) -> str:
         "OPENAI_API_KEY",
         "OPENROUTER_API_KEY",
         "NVIDIA_API_KEY",
+        "ZAI_API_KEY",
+        "CEREBRAS_API_KEY",
         "GROQ_API_KEY",
         "ANTHROPIC_API_KEY",
         "DEEPSEEK_API_KEY",
@@ -449,6 +451,27 @@ def _resolve_model_and_settings(
             extra_body={"chat_template_kwargs": {"enable_thinking": False}},
         )
         return nim_model, nim_settings
+
+    if isinstance(model_name, str) and model_name.startswith("zai:"):
+        zai_model_id = model_name.split(":", 1)[1].strip()
+        if not zai_model_id:
+            raise ValueError(
+                f"Invalid Z.ai model specifier '{model_name}': expected 'zai:<model_id>'."
+            )
+        api_key = os.environ.get("ZAI_API_KEY", "").strip()
+        if not api_key:
+            raise ValueError("ZAI_API_KEY must be set to use Z.ai models.")
+        from pydantic_ai.models.openai import OpenAIChatModel
+        from pydantic_ai.providers.zai import ZaiProvider
+
+        zai_model = OpenAIChatModel(zai_model_id, provider=ZaiProvider(api_key=api_key))
+        zai_settings = ModelSettings(
+            timeout=25.0,
+            max_tokens=256,
+            temperature=0.0,
+            extra_body={"thinking": {"type": "disabled"}},
+        )
+        return zai_model, zai_settings
 
     agent_settings = ModelSettings(cache={"messages": False}) if cache_friendly else None
     return model_name, agent_settings
