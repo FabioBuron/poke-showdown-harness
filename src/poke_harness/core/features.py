@@ -1,6 +1,6 @@
 """Fixed-size float32 feature encoder for ``BattleState``.
 
-Feature vector layout v4 (``FEATURE_DIM = 324``):
+Feature vector layout v5 (``FEATURE_DIM = 351``):
 - ``[0:14]``    Global features (``GLOBAL_FEATURE_DIM = 14``):
   - ``0..7``: v3 global features (``force_switch``, ``my_remaining / 6.0``,
     ``opponent_remaining_pokemon / 6.0``, ``min(turn / 100.0, 1.0)``,
@@ -16,25 +16,28 @@ Feature vector layout v4 (``FEATURE_DIM = 324``):
   - ``24:31``: active Gen 1 Randbats Bayesian beliefs (``prob_sleep``, ``prob_para``,
     ``prob_explosion``, ``prob_recovery``, ``prob_setup``, ``prob_freeze_ice``,
     ``expected_unrevealed_max_dmg``)
-- ``[75:151]``  My moves (``4 * 19 = 76``)
-- ``[151:196]`` My bench (``5 * 9 = 45``)
-- ``[196:276]`` Opponent bench (``5 * 16 = 80``):
+- ``[75:163]``  My moves (``4 * 22 = 88``; slots ``19..21``: ``status_move_blocked``,
+  ``heal_net_gain``, ``is_partial_trap``)
+- ``[163:223]`` My bench (``5 * 12 = 60``; slots ``9..11``: ``opp_expected_damage_vs_bench``,
+  ``bench_max_expected_damage_vs_opp``, ``bench_is_safe_pivot``)
+- ``[223:303]`` Opponent bench (``5 * 16 = 80``):
   - ``0..9``: v3 opponent bench features
   - ``10:16``: opponent bench threat beliefs (``prob_sleep``, ``prob_para``,
     ``prob_explosion``, ``prob_recovery``, ``prob_setup``, ``prob_freeze_ice``)
-- ``[276:324]`` Multi-turn sliding window history (``4 * 12 = 48``, ``t-1 .. t-4``):
+- ``[303:351]`` Multi-turn sliding window history (``4 * 12 = 48``, ``t-1 .. t-4``):
   - ``exists``, ``my_was_switch``, ``my_used_status``, ``my_used_recovery``,
     ``my_dmg_dealt_frac``, ``opp_was_switch``, ``opp_used_status``,
     ``opp_used_recovery``, ``opp_dmg_dealt_frac``, ``my_fainted_event``,
     ``opp_fainted_event``, ``status_inflicted_event``
 
-Legacy layouts are preserved via ``encode_battle_state_v3`` (``FEATURE_DIM_V3 = 233``)
-and ``encode_battle_state_v2`` (``FEATURE_DIM_V2 = 156``).
+Legacy layouts are preserved via ``encode_battle_state_v4`` (``FEATURE_DIM_V4 = 324``),
+``encode_battle_state_v3`` (``FEATURE_DIM_V3 = 233``), and ``encode_battle_state_v2``
+(``FEATURE_DIM_V2 = 156``).
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 import numpy as np
 
@@ -82,8 +85,8 @@ FEATURE_DIM_V2: int = (
 GLOBAL_FEATURE_DIM_V3: int = 8
 ACTIVE_VOLATILE_DIM: int = 6
 OPP_THREAT_DIM: int = 4
-MOVE_FEATURE_DIM: int = 19
-BENCH_FEATURE_DIM: int = 9
+MOVE_FEAT_DIM_V3: int = 19
+BENCH_FEAT_DIM_V3: int = 9
 OPP_BENCH_FEATURE_DIM_V3: int = 10
 CONTEXT_DIM_V3: int = (
     GLOBAL_FEATURE_DIM_V3
@@ -92,12 +95,12 @@ CONTEXT_DIM_V3: int = (
 )
 FEATURE_DIM_V3: int = (
     CONTEXT_DIM_V3
-    + NUM_MOVE_SLOTS * MOVE_FEATURE_DIM
-    + NUM_BENCH_SLOTS * BENCH_FEATURE_DIM
+    + NUM_MOVE_SLOTS * MOVE_FEAT_DIM_V3
+    + NUM_BENCH_SLOTS * BENCH_FEAT_DIM_V3
     + NUM_OPP_BENCH_SLOTS * OPP_BENCH_FEATURE_DIM_V3
 )
 
-# v4 dimensions
+# v4 & v5 dimensions
 GLOBAL_TEMPORAL_DIM: int = 6
 GLOBAL_FEATURE_DIM: int = GLOBAL_FEATURE_DIM_V3 + GLOBAL_TEMPORAL_DIM
 OPP_ACTIVE_BELIEF_DIM: int = 7
@@ -109,6 +112,16 @@ CONTEXT_DIM: int = (
     + (ACTIVE_FEATURE_DIM + MY_ACTIVE_MATCHUP_DIM + ACTIVE_VOLATILE_DIM + OPP_THREAT_DIM)
     + (ACTIVE_FEATURE_DIM + ACTIVE_VOLATILE_DIM + OPP_ACTIVE_BELIEF_DIM)
 )
+FEATURE_DIM_V4: int = (
+    CONTEXT_DIM
+    + NUM_MOVE_SLOTS * MOVE_FEAT_DIM_V3
+    + NUM_BENCH_SLOTS * BENCH_FEAT_DIM_V3
+    + NUM_OPP_BENCH_SLOTS * OPP_BENCH_FEATURE_DIM
+    + HISTORY_SLOTS * HISTORY_FEAT_DIM
+)
+
+MOVE_FEATURE_DIM: int = 22
+BENCH_FEATURE_DIM: int = 12
 MOVE_SLOTS: int = NUM_MOVE_SLOTS
 MOVE_FEAT_DIM: int = MOVE_FEATURE_DIM
 BENCH_SLOTS: int = NUM_BENCH_SLOTS
@@ -136,7 +149,8 @@ assert (
     + HISTORY_SLOTS * HISTORY_FEAT_DIM
     == FEATURE_DIM
 )
-assert FEATURE_DIM == 324
+assert FEATURE_DIM == 351
+assert FEATURE_DIM_V4 == 324
 assert FEATURE_DIM_V3 == 233
 assert FEATURE_DIM_V2 == 156
 
@@ -145,7 +159,13 @@ _CATEGORY_INDEX: dict[str, int] = {cat: idx for idx, cat in enumerate(CATEGORY_O
 
 
 def _clip01(value: float) -> float:
-    return float(np.clip(value, 0.0, 1.0))
+    v = float(value)
+    return 0.0 if v <= 0.0 else (1.0 if v >= 1.0 else v)
+
+
+def _clip_boost(value: float) -> float:
+    v = float(value)
+    return -6.0 if v <= -6.0 else (6.0 if v >= 6.0 else v)
 
 
 def _encode_active(pokemon: ActivePokemonState, out: np.ndarray, offset: int) -> None:
@@ -163,7 +183,7 @@ def _encode_active(pokemon: ActivePokemonState, out: np.ndarray, offset: int) ->
     boosts_offset = offset + 2 + len(STATUS_ORDER)
     for idx, stat in enumerate(BOOST_ORDER):
         raw_boost = float(pokemon.boosts.get(stat, 0))
-        clipped_boost = float(np.clip(raw_boost, -6.0, 6.0))
+        clipped_boost = _clip_boost(raw_boost)
         out[boosts_offset + idx] = (clipped_boost + 6.0) / 12.0
 
     base_stats_offset = boosts_offset + len(BOOST_ORDER)
@@ -225,9 +245,16 @@ def _encode_move_base(move: MoveInfo, out: np.ndarray, offset: int) -> None:
     out[offset + 17] = _clip01(float(move.accuracy_weighted_damage))
 
 
-def _encode_move(move: MoveInfo, out: np.ndarray, offset: int) -> None:
+def _encode_move_v3(move: MoveInfo, out: np.ndarray, offset: int) -> None:
     _encode_move_base(move, out, offset)
     out[offset + 18] = _clip01(float(move.pp_fraction))
+
+
+def _encode_move(move: MoveInfo, out: np.ndarray, offset: int) -> None:
+    _encode_move_v3(move, out, offset)
+    out[offset + 19] = 1.0 if move.status_move_blocked else 0.0
+    out[offset + 20] = _clip01(float(move.heal_net_gain))
+    out[offset + 21] = 1.0 if move.is_partial_trap else 0.0
 
 
 def _encode_bench_base(pokemon: BenchPokemonState, out: np.ndarray, offset: int) -> None:
@@ -241,9 +268,16 @@ def _encode_bench_base(pokemon: BenchPokemonState, out: np.ndarray, offset: int)
     out[offset + 7] = 1.0 if pokemon.is_paralyzed else 0.0
 
 
-def _encode_bench(pokemon: BenchPokemonState, out: np.ndarray, offset: int) -> None:
+def _encode_bench_v3(pokemon: BenchPokemonState, out: np.ndarray, offset: int) -> None:
     _encode_bench_base(pokemon, out, offset)
     out[offset + 8] = 1.0 if pokemon.is_burned_or_poisoned else 0.0
+
+
+def _encode_bench(pokemon: BenchPokemonState, out: np.ndarray, offset: int) -> None:
+    _encode_bench_v3(pokemon, out, offset)
+    out[offset + 9] = _clip01(float(pokemon.opp_expected_damage_vs_bench))
+    out[offset + 10] = _clip01(float(pokemon.bench_max_expected_damage_vs_opp))
+    out[offset + 11] = 1.0 if pokemon.bench_is_safe_pivot else 0.0
 
 
 def _encode_opp_bench_v3(
@@ -371,12 +405,12 @@ def encode_battle_state_v3(state: BattleState) -> np.ndarray:
     offset += ACTIVE_VOLATILE_DIM
 
     for slot, move in enumerate(state.my_moves[:NUM_MOVE_SLOTS]):
-        _encode_move(move, vec, offset + slot * MOVE_FEATURE_DIM)
-    offset += NUM_MOVE_SLOTS * MOVE_FEATURE_DIM
+        _encode_move_v3(move, vec, offset + slot * MOVE_FEAT_DIM_V3)
+    offset += NUM_MOVE_SLOTS * MOVE_FEAT_DIM_V3
 
     for slot, bench_mon in enumerate(state.my_bench[:NUM_BENCH_SLOTS]):
-        _encode_bench(bench_mon, vec, offset + slot * BENCH_FEATURE_DIM)
-    offset += NUM_BENCH_SLOTS * BENCH_FEATURE_DIM
+        _encode_bench_v3(bench_mon, vec, offset + slot * BENCH_FEAT_DIM_V3)
+    offset += NUM_BENCH_SLOTS * BENCH_FEAT_DIM_V3
 
     for slot, opp_bench_mon in enumerate(state.opponent_bench[:NUM_OPP_BENCH_SLOTS]):
         _encode_opp_bench_v3(opp_bench_mon, vec, offset + slot * OPP_BENCH_FEATURE_DIM_V3)
@@ -386,9 +420,15 @@ def encode_battle_state_v3(state: BattleState) -> np.ndarray:
     return vec
 
 
-def encode_battle_state(state: BattleState) -> np.ndarray:
-    """Encode a ``BattleState`` into a fixed-size v4 (324-dim) ``float32`` vector in ``[0.0, 1.0]``."""
-    vec = np.zeros(FEATURE_DIM, dtype=np.float32)
+def _encode_v4_or_v5(
+    state: BattleState,
+    feature_dim: int,
+    move_feat_dim: int,
+    bench_feat_dim: int,
+    encode_move_fn: Callable[[MoveInfo, np.ndarray, int], None],
+    encode_bench_fn: Callable[[BenchPokemonState, np.ndarray, int], None],
+) -> np.ndarray:
+    vec = np.zeros(feature_dim, dtype=np.float32)
 
     _encode_global_v3(state, vec)
     vec[8] = _clip01(float(state.my_sleep_turns_norm))
@@ -409,12 +449,12 @@ def encode_battle_state(state: BattleState) -> np.ndarray:
     offset += OPP_ACTIVE_BELIEF_DIM
 
     for slot, move in enumerate(state.my_moves[:NUM_MOVE_SLOTS]):
-        _encode_move(move, vec, offset + slot * MOVE_FEATURE_DIM)
-    offset += NUM_MOVE_SLOTS * MOVE_FEATURE_DIM
+        encode_move_fn(move, vec, offset + slot * move_feat_dim)
+    offset += NUM_MOVE_SLOTS * move_feat_dim
 
     for slot, bench_mon in enumerate(state.my_bench[:NUM_BENCH_SLOTS]):
-        _encode_bench(bench_mon, vec, offset + slot * BENCH_FEATURE_DIM)
-    offset += NUM_BENCH_SLOTS * BENCH_FEATURE_DIM
+        encode_bench_fn(bench_mon, vec, offset + slot * bench_feat_dim)
+    offset += NUM_BENCH_SLOTS * bench_feat_dim
 
     for slot, opp_bench_mon in enumerate(state.opponent_bench[:NUM_OPP_BENCH_SLOTS]):
         _encode_opp_bench(opp_bench_mon, vec, offset + slot * OPP_BENCH_FEATURE_DIM)
@@ -428,17 +468,44 @@ def encode_battle_state(state: BattleState) -> np.ndarray:
     return vec
 
 
+def encode_battle_state_v4(state: BattleState) -> np.ndarray:
+    """Encode a ``BattleState`` into the legacy v4 324-dim ``float32`` vector in ``[0.0, 1.0]``."""
+    return _encode_v4_or_v5(
+        state,
+        FEATURE_DIM_V4,
+        MOVE_FEAT_DIM_V3,
+        BENCH_FEAT_DIM_V3,
+        _encode_move_v3,
+        _encode_bench_v3,
+    )
+
+
+def encode_battle_state(state: BattleState) -> np.ndarray:
+    """Encode a ``BattleState`` into a fixed-size v5 (351-dim) ``float32`` vector in ``[0.0, 1.0]``."""
+    return _encode_v4_or_v5(
+        state,
+        FEATURE_DIM,
+        MOVE_FEAT_DIM,
+        BENCH_FEAT_DIM,
+        _encode_move,
+        _encode_bench,
+    )
+
+
 def encode_battle_state_for_dim(state: BattleState, feature_dim: int) -> np.ndarray:
-    """Dispatch state encoding to v4 (324), v3 (233), or legacy v2 (156) based on model feature_dim."""
+    """Dispatch state encoding to v5 (351), v4 (324), v3 (233), or v2 (156) based on model feature_dim."""
     if feature_dim == FEATURE_DIM:
         return encode_battle_state(state)
+    if feature_dim == FEATURE_DIM_V4:
+        return encode_battle_state_v4(state)
     if feature_dim == FEATURE_DIM_V3:
         return encode_battle_state_v3(state)
     if feature_dim == FEATURE_DIM_V2:
         return encode_battle_state_v2(state)
     raise ValueError(
         f"Unsupported model feature_dim={feature_dim}. "
-        f"Expected {FEATURE_DIM} (v4), {FEATURE_DIM_V3} (v3), or {FEATURE_DIM_V2} (v2)."
+        f"Expected {FEATURE_DIM} (v5), {FEATURE_DIM_V4} (v4), "
+        f"{FEATURE_DIM_V3} (v3), or {FEATURE_DIM_V2} (v2)."
     )
 
 

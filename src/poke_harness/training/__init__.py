@@ -6,6 +6,7 @@ from poke_harness.training.ppo import (
     RolloutBatch,
     RolloutBuffer,
     compute_board_potential,
+    compute_team_board_potential,
     compute_turn_reward,
 )
 from poke_harness.training.selfplay import SelfPlayPoolPlayer, SnapshotPool
@@ -18,5 +19,6 @@ __all__ = [
     "SelfPlayPoolPlayer",
     "SnapshotPool",
     "compute_board_potential",
+    "compute_team_board_potential",
     "compute_turn_reward",
 ]

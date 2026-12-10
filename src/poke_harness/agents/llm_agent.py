@@ -40,8 +40,17 @@ LLM_EXCLUDED_MOVE_FIELDS: frozenset[str] = frozenset(
         "is_self_boost",
         "has_priority",
         "is_self_ko",
+        "status_move_blocked",
+        "heal_net_gain",
+        "is_partial_trap",
     }
 )
+
+_LLM_BENCH_EXCLUDED_FIELDS: set[str] = {
+    "opp_expected_damage_vs_bench",
+    "bench_max_expected_damage_vs_opp",
+    "bench_is_safe_pivot",
+}
 
 
 _LLM_BELIEF_FIELDS: set[str] = {
@@ -75,6 +84,7 @@ def serialize_state_for_llm(state: BattleState) -> str:
             "opp_must_recharge": True,
             "my_consecutive_switches_norm": True,
             "my_moves": {"__all__": set(LLM_EXCLUDED_MOVE_FIELDS)},
+            "my_bench": {"__all__": _LLM_BENCH_EXCLUDED_FIELDS},
             "my_active": _LLM_BELIEF_FIELDS,
             "opponent_active": {"offensive_multiplier", "defensive_multiplier", *_LLM_BELIEF_FIELDS},
             "opponent_bench": {"__all__": _LLM_BENCH_BELIEF_FIELDS},

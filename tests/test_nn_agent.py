@@ -229,3 +229,80 @@ class TestBenchmarkNNHelpers(unittest.TestCase):
         self.assertIs(agent.metrics_store, self.store)
         self.assertTrue(agent.deterministic)
         self.assertEqual(agent.opponent_name, "heuristic")
+
+    def test_ensemble_player_mixed_feature_dims_parity(self) -> None:
+        import torch
+        from poke_harness.agents.nn_model import (
+            EnsemblePolicyNet,
+            EntityTransformerNet,
+            load_checkpoint,
+            save_ensemble_checkpoint,
+        )
+        from poke_harness.core.actions import get_action_mask
+        from poke_harness.core.features import (
+            BENCH_FEAT_DIM_V3,
+            MOVE_FEAT_DIM_V3,
+        )
+        from poke_harness.core.state import extract_battle_state
+
+        torch.manual_seed(101)
+        m_v4 = EntityTransformerNet(
+            d_model=32,
+            n_heads=4,
+            n_layers=1,
+            move_dim=MOVE_FEAT_DIM_V3,
+            bench_dim=BENCH_FEAT_DIM_V3,
+        )
+        m_v5 = EntityTransformerNet(
+            d_model=32,
+            n_heads=4,
+            n_layers=1,
+            use_attn_pool=True,
+            use_swiglu=True,
+            use_aux_heads=True,
+        )
+        p_v4 = Path(self.tmpdir.name) / "m_v4.pt"
+        p_v5 = Path(self.tmpdir.name) / "m_v5.pt"
+        ens_path = Path(self.tmpdir.name) / "ens.pt"
+        save_checkpoint(p_v4, m_v4)
+        save_checkpoint(p_v5, m_v5)
+        save_ensemble_checkpoint(ens_path, [p_v4, p_v5], weights=[0.4, 0.6])
+
+        loaded_ens = load_checkpoint(ens_path, device="cpu")
+        self.assertIsInstance(loaded_ens, EnsemblePolicyNet)
+        assert isinstance(loaded_ens, EnsemblePolicyNet)
+
+        player = NNHarnessPlayer(
+            agent_name="nn-ensemble",
+            metrics_store=self.store,
+            checkpoint_path=ens_path,
+            deterministic=True,
+            start_listening=False,
+        )
+
+        for turn, force_switch in ((1, False), (2, True)):
+            battle = _make_battle(turn=turn, force_switch=force_switch)
+            legal_ids = get_legal_action_ids(battle)
+            mask = get_action_mask(battle)
+            state = extract_battle_state(battle)
+            with torch.inference_mode():
+                probs = loaded_ens.select_probs_from_state(state, mask)
+                expected_slot = int(
+                    probs.masked_fill(
+                        ~torch.as_tensor(mask, dtype=torch.bool), -1.0
+                    )
+                    .argmax(dim=-1)
+                    .item()
+                )
+            slot_to_id = dict(zip((i for i, ok in enumerate(mask) if ok), legal_ids))
+            expected_id = slot_to_id[expected_slot]
+
+            order = player.choose_move(battle)
+            self.assertIsInstance(order, BattleOrder)
+            row = self.store._require_conn().execute(
+                "SELECT chosen_action, used_fallback FROM turns WHERE turn_number = ?",
+                [turn],
+            ).fetchone()
+            assert row is not None
+            self.assertEqual(row[0], expected_id)
+            self.assertFalse(row[1])

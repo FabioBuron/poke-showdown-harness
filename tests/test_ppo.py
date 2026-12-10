@@ -36,6 +36,7 @@ from poke_harness.core.state import (
     ActivePokemonState,
     BattleState,
     BenchPokemonState,
+    OpponentBenchPokemonState,
 )
 from poke_harness.training.ppo import (
     PPOConfig,
@@ -43,6 +44,7 @@ from poke_harness.training.ppo import (
     RolloutBatch,
     RolloutBuffer,
     compute_board_potential,
+    compute_team_board_potential,
     compute_turn_reward,
     resolve_device,
 )
@@ -339,7 +341,15 @@ class PPOTrainerTests(unittest.TestCase):
         metrics = trainer.update(buf, last_value=0.0)
         self.assertEqual(
             set(metrics.keys()),
-            {"policy_loss", "value_loss", "entropy", "total_loss"},
+            {
+                "policy_loss",
+                "value_loss",
+                "entropy",
+                "total_loss",
+                "kl_ref",
+                "approx_kl",
+                "aux_loss",
+            },
         )
         for key, value in metrics.items():
             self.assertIsInstance(value, float, msg=f"{key} should be float")
@@ -363,6 +373,9 @@ class PPOTrainerTests(unittest.TestCase):
                 "value_loss": 0.0,
                 "entropy": 0.0,
                 "total_loss": 0.0,
+                "kl_ref": 0.0,
+                "approx_kl": 0.0,
+                "aux_loss": 0.0,
             },
         )
 
@@ -437,6 +450,307 @@ class PPOTrainerTests(unittest.TestCase):
         metrics = trainer.update(buf, last_value=0.0)
         self.assertTrue(math.isfinite(metrics["policy_loss"]))
         self.assertGreater(metrics["entropy"], 0.5)  # 2-option decisions -> ~ln(2)=0.693, not diluted by 0.0 forced turns
+
+    def test_rollout_batch_old_values_and_config_validation(self) -> None:
+        buf = RolloutBuffer()
+        obs = np.zeros(FEATURE_DIM, dtype=np.float32)
+        mask = np.ones(ACTION_SPACE_SIZE, dtype=bool)
+        buf.add(obs, mask, 0, -1.0, 0.5, 0.25, False)
+        buf.add(obs, mask, 1, -1.0, 1.0, 0.75, True)
+        buf.compute_returns_and_advantages(last_value=0.0, gamma=0.99, gae_lambda=0.95)
+        batches = list(buf.iter_minibatches(batch_size=2))
+        self.assertEqual(len(batches), 1)
+        assert batches[0].old_values is not None
+        self.assertEqual(sorted(batches[0].old_values.tolist()), [0.25, 0.75])
+
+        with self.assertRaises(ValueError):
+            PPOConfig(value_loss_type="smooth_l1")
+        with self.assertRaises(ValueError):
+            PPOConfig(value_clip_eps=-0.1)
+        with self.assertRaises(ValueError):
+            PPOConfig(kl_ref_coef=-0.01)
+        with self.assertRaises(ValueError):
+            PPOConfig(target_kl=-0.05)
+        with self.assertRaises(ValueError):
+            PPOConfig(aux_loss_coef=-0.1)
+
+    def test_huber_and_clipped_value_loss(self) -> None:
+        import copy
+
+        torch.manual_seed(33)
+        base_model = ActorCriticNet(hidden_sizes=(32,))
+        obs = np.random.rand(8, FEATURE_DIM).astype(np.float32)
+        mask = np.array([True, True] + [False] * 7, dtype=bool)
+
+        def _make_buf() -> RolloutBuffer:
+            b = RolloutBuffer()
+            for i in range(8):
+                b.add(obs[i], mask, 0, -0.7, 10.0 if i == 7 else 0.0, -5.0, i == 7)
+            return b
+
+        # Huber (delta=0.5) yields smaller value_loss than MSE on large errors
+        m_mse = copy.deepcopy(base_model)
+        m_huber = copy.deepcopy(base_model)
+        t_mse = PPOTrainer(m_mse, PPOConfig(epochs=1, batch_size=8, value_loss_type="mse"))
+        t_huber = PPOTrainer(m_huber, PPOConfig(epochs=1, batch_size=8, value_loss_type="huber"))
+        met_mse = t_mse.update(_make_buf(), last_value=0.0)
+        met_huber = t_huber.update(_make_buf(), last_value=0.0)
+        self.assertLess(met_huber["value_loss"], met_mse["value_loss"])
+
+        # Value clipping around old_values takes max(unclipped, clipped) >= unclipped
+        m_clip = copy.deepcopy(base_model)
+        m_noclip = copy.deepcopy(base_model)
+        buf_clip = _make_buf()
+        buf_noclip = _make_buf()
+        # Run 2 epochs with high lr so predicted values drift away from old_values (-5.0)
+        t_noclip = PPOTrainer(m_noclip, PPOConfig(epochs=1, batch_size=8, lr=0.0, value_clip_eps=0.0))
+        t_clip = PPOTrainer(m_clip, PPOConfig(epochs=1, batch_size=8, lr=0.0, value_clip_eps=0.1))
+        met_noclip = t_noclip.update(buf_noclip, last_value=0.0)
+        met_clip = t_clip.update(buf_clip, last_value=0.0)
+        # Since initial model output ~0.0 and old_values=-5.0, clipped prediction is -4.9 -> huge clipped error
+        self.assertGreater(met_clip["value_loss"], met_noclip["value_loss"])
+
+    def test_kl_ref_masked_regularization_zero_grad_and_actor_invariance(self) -> None:
+        import copy
+
+        torch.manual_seed(55)
+        model = EntityTransformerNet(
+            d_model=32, n_heads=4, n_layers=1, use_privileged_critic=True
+        )
+        ref_same = copy.deepcopy(model)
+        trainer_same = PPOTrainer(
+            model,
+            PPOConfig(epochs=1, batch_size=8, lr=0.0, kl_ref_coef=0.1),
+            device="cpu",
+            ref_model=ref_same,
+        )
+        buf = RolloutBuffer()
+        obs_batch = torch.rand(8, FEATURE_DIM)
+        moves_end = CONTEXT_DIM + MOVE_SLOTS * MOVE_FEAT_DIM
+        bench_end = moves_end + BENCH_SLOTS * BENCH_FEAT_DIM
+        obs_batch[:, CONTEXT_DIM:moves_end].reshape(8, MOVE_SLOTS, MOVE_FEAT_DIM)[:, :, 0] = 1.0
+        obs_batch[:, moves_end:bench_end].reshape(8, BENCH_SLOTS, BENCH_FEAT_DIM)[:, :, 0] = 1.0
+        priv_a = torch.rand(8, PRIV_DIM)
+        priv_b = torch.rand(8, PRIV_DIM)
+        mask = np.array([True, True, False, False, True, False, False, False, False], dtype=bool)
+        for i in range(8):
+            buf.add(
+                obs_batch[i].numpy(),
+                mask,
+                0,
+                -1.0,
+                0.5 if i == 7 else 0.0,
+                0.0,
+                i == 7,
+                priv_obs=priv_a[i].numpy(),
+            )
+        met_same = trainer_same.update(buf, last_value=0.0)
+        self.assertAlmostEqual(met_same["kl_ref"], 0.0, places=5)
+
+        # Different ref_model -> positive kl_ref, ref_model untouched & zero grad, Actor invariant to priv_obs
+        ref_diff = EntityTransformerNet(
+            d_model=32, n_heads=4, n_layers=1, use_privileged_critic=True
+        )
+        ref_before = [p.detach().clone() for p in ref_diff.parameters()]
+        m_a = copy.deepcopy(model)
+        m_b = copy.deepcopy(model)
+        t_a = PPOTrainer(m_a, PPOConfig(epochs=1, batch_size=8, lr=1e-3, kl_ref_coef=0.2), ref_model=ref_diff)
+        t_b = PPOTrainer(m_b, PPOConfig(epochs=1, batch_size=8, lr=1e-3, kl_ref_coef=0.2), ref_model=copy.deepcopy(ref_diff))
+
+        def _make_priv_buf(priv_tensor: torch.Tensor) -> RolloutBuffer:
+            b = RolloutBuffer()
+            for i in range(8):
+                b.add(
+                    obs_batch[i].numpy(),
+                    mask,
+                    0,
+                    -1.0,
+                    0.5 if i == 7 else 0.0,
+                    0.0,
+                    i == 7,
+                    priv_obs=priv_tensor[i].numpy(),
+                )
+            b.compute_returns_and_advantages(0.0, 0.99, 0.95)
+            return b
+
+        torch.manual_seed(99)
+        met_a = t_a.update(_make_priv_buf(priv_a), last_value=0.0)
+        torch.manual_seed(99)
+        met_b = t_b.update(_make_priv_buf(priv_b), last_value=0.0)
+
+        self.assertGreater(met_a["kl_ref"], 0.0)
+        self.assertAlmostEqual(met_a["kl_ref"], met_b["kl_ref"], places=6)
+        # ref_model parameters must never require grad, get .grad, or change
+        for p_before, p_after in zip(ref_before, ref_diff.parameters(), strict=True):
+            self.assertFalse(p_after.requires_grad)
+            self.assertIsNone(p_after.grad)
+            self.assertTrue(torch.equal(p_before, p_after))
+
+    def test_target_kl_early_stopping(self) -> None:
+        torch.manual_seed(61)
+        model = ActorCriticNet(hidden_sizes=(32,))
+        trainer = PPOTrainer(
+            model,
+            PPOConfig(epochs=10, batch_size=8, lr=5e-2, target_kl=1e-7),
+            device="cpu",
+        )
+        buf = RolloutBuffer()
+        mask = np.array([True, True, False, False, False, False, False, False, False], dtype=bool)
+        for i in range(16):
+            obs = np.random.rand(FEATURE_DIM).astype(np.float32)
+            with torch.inference_mode():
+                act_t, lp_t, val_t = model.act(torch.as_tensor(obs).unsqueeze(0), torch.as_tensor(mask).unsqueeze(0))
+            buf.add(obs, mask, int(act_t.item()), float(lp_t.item()), 1.0 if i == 15 else -0.5, float(val_t.item()), i == 15)
+
+        step_calls = 0
+        orig_step = trainer.optimizer.step
+
+        def counting_step(*args, **kwargs):
+            nonlocal step_calls
+            step_calls += 1
+            return orig_step(*args, **kwargs)
+
+        with patch.object(trainer.optimizer, "step", side_effect=counting_step):
+            metrics = trainer.update(buf, last_value=0.0)
+
+        # 16 samples / batch_size 8 = 2 steps per epoch -> stops after epoch 1 (2 steps < 20 steps)
+        self.assertLess(step_calls, 20)
+        self.assertEqual(step_calls, 2)
+        self.assertGreater(metrics["approx_kl"], 1.5 * 1e-7)
+
+    def test_aux_opponent_modeling_loss_in_ppo_update(self) -> None:
+        from poke_harness.core.features import HISTORY_FEAT_DIM, HISTORY_SLOTS
+
+        torch.manual_seed(88)
+        model_on = EntityTransformerNet(
+            d_model=32,
+            n_heads=4,
+            n_layers=1,
+            use_attn_pool=True,
+            use_swiglu=True,
+            use_aux_heads=True,
+        )
+        model_off = EntityTransformerNet(
+            d_model=32,
+            n_heads=4,
+            n_layers=1,
+            use_attn_pool=True,
+            use_swiglu=True,
+            use_aux_heads=True,
+        )
+        model_off.load_state_dict(model_on.state_dict())
+        assert model_off.aux_opp_head is not None
+        aux_before_off = [p.detach().clone() for p in model_off.aux_opp_head.parameters()]
+
+        hist0_start = FEATURE_DIM - HISTORY_SLOTS * HISTORY_FEAT_DIM
+        moves_end = CONTEXT_DIM + MOVE_SLOTS * MOVE_FEAT_DIM
+        bench_end = moves_end + BENCH_SLOTS * BENCH_FEAT_DIM
+
+        def _make_aux_buf() -> RolloutBuffer:
+            buf = RolloutBuffer()
+            mask = np.array([True, True] + [False] * 7, dtype=bool)
+            for t in range(8):
+                obs = np.zeros(FEATURE_DIM, dtype=np.float32)
+                obs[CONTEXT_DIM:moves_end].reshape(MOVE_SLOTS, MOVE_FEAT_DIM)[:, 0] = 1.0
+                obs[moves_end:bench_end].reshape(BENCH_SLOTS, BENCH_FEAT_DIM)[:, 0] = 1.0
+                if t > 0 and t != 4:
+                    obs[hist0_start + 0] = 1.0  # hist_exists
+                    obs[hist0_start + 5] = 1.0 if (t % 2 == 1) else 0.0  # opp_was_switch
+                    obs[hist0_start + 8] = 0.25 if (t % 2 == 0) else 0.0  # opp_dmg_dealt_frac
+                with torch.inference_mode():
+                    act_t, lp_t, val_t = model_on.act(
+                        torch.as_tensor(obs).unsqueeze(0),
+                        torch.as_tensor(mask).unsqueeze(0),
+                    )
+                done = t in (3, 7)
+                buf.add(
+                    obs,
+                    mask,
+                    int(act_t.item()),
+                    float(lp_t.item()),
+                    1.0 if done else 0.0,
+                    float(val_t.item()),
+                    done,
+                )
+            return buf
+
+        buf_on = _make_aux_buf()
+        buf_on.compute_returns_and_advantages(0.0, 0.99, 0.95)
+        full_batch = next(buf_on.iter_minibatches(batch_size=8))
+        assert full_batch.aux_mask is not None
+        # t=0,1,2 have valid next-step history (t=3 is done=True -> masked; t=4,5,6 valid; t=7 done=True -> masked)
+        self.assertEqual(int(full_batch.aux_mask.sum().item()), 6)
+
+        trainer_on = PPOTrainer(
+            model_on,
+            PPOConfig(epochs=2, batch_size=8, lr=1e-3, aux_loss_coef=0.5),
+            device="cpu",
+        )
+        assert model_on.aux_opp_head is not None
+        aux_before_on = [p.detach().clone() for p in model_on.aux_opp_head.parameters()]
+        met_on = trainer_on.update(buf_on, last_value=0.0)
+        self.assertTrue(math.isfinite(met_on["aux_loss"]))
+        self.assertGreater(met_on["aux_loss"], 0.0)
+        for p in model_on.aux_opp_head.parameters():
+            self.assertIsNotNone(p.grad)
+            assert p.grad is not None
+            self.assertGreater(float(p.grad.abs().sum().item()), 0.0)
+        self.assertTrue(
+            any(
+                not torch.equal(b, a.detach())
+                for b, a in zip(aux_before_on, model_on.aux_opp_head.parameters(), strict=True)
+            )
+        )
+
+        # When aux_loss_coef=0.0, aux_opp_head is untouched and aux_loss==0.0
+        trainer_off = PPOTrainer(
+            model_off,
+            PPOConfig(epochs=2, batch_size=8, lr=1e-3, aux_loss_coef=0.0),
+            device="cpu",
+        )
+        met_off = trainer_off.update(_make_aux_buf(), last_value=0.0)
+        self.assertEqual(met_off["aux_loss"], 0.0)
+        for b, a in zip(aux_before_off, model_off.aux_opp_head.parameters(), strict=True):
+            self.assertIsNone(a.grad)
+            self.assertTrue(torch.equal(b, a.detach()))
+
+    def test_aux_mask_excludes_forced_switch_transitions(self) -> None:
+        from poke_harness.core.features import HISTORY_FEAT_DIM, HISTORY_SLOTS
+
+        hist0_start = FEATURE_DIM - HISTORY_SLOTS * HISTORY_FEAT_DIM
+        buf = RolloutBuffer()
+        mask = np.array([True, True] + [False] * 7, dtype=bool)
+        # 4-step trajectory:
+        # t=0 (normal) -> t=1 (forced switch, obs[0]=1.0) -> t=2 (normal) -> t=3 (normal, done=True)
+        # Transition 0->1 is masked (next is force_switch), 1->2 is masked (curr is force_switch),
+        # only transition 2->3 is valid (total valid == 1).
+        for t in range(4):
+            obs = np.zeros(FEATURE_DIM, dtype=np.float32)
+            obs[0] = 1.0 if t == 1 else 0.0
+            if t > 0:
+                obs[hist0_start + 0] = 1.0
+                obs[hist0_start + 5] = 1.0
+                obs[hist0_start + 8] = 0.4
+            done = t == 3
+            buf.add(obs, mask, 0, -0.5, 0.0, 0.0, done)
+
+        buf.compute_returns_and_advantages(0.0, 0.99, 0.95)
+        batch = next(buf.iter_minibatches(batch_size=4))
+        assert batch.aux_mask is not None
+        self.assertEqual(int(batch.aux_mask.sum().item()), 1)
+
+        # If t=2 is also done=True with t=1 forced switch (0->1 and 1->2), zero valid aux targets remain.
+        buf_all_masked = RolloutBuffer()
+        for t in range(3):
+            obs = np.zeros(FEATURE_DIM, dtype=np.float32)
+            obs[0] = 1.0 if t == 1 else 0.0
+            if t > 0:
+                obs[hist0_start + 0] = 1.0
+            buf_all_masked.add(obs, mask, 0, -0.5, 0.0, 0.0, t == 2)
+        buf_all_masked.compute_returns_and_advantages(0.0, 0.99, 0.95)
+        batch_zero = next(buf_all_masked.iter_minibatches(batch_size=3))
+        assert batch_zero.aux_mask is not None
+        self.assertEqual(int(batch_zero.aux_mask.sum().item()), 0)
 
 
 def _load_train_ppo_module():
@@ -1071,6 +1385,365 @@ class TrainPPOScriptTests(unittest.TestCase):
         ):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 self.train_ppo.parse_args(bad)
+
+    def test_stability_cli_flags_ref_model_and_single_port_annealing(self) -> None:
+        from poke_env import AccountConfiguration, LocalhostServerConfiguration
+
+        args = self.train_ppo.parse_args(
+            [
+                "--gamma",
+                "0.995",
+                "--gae-lambda",
+                "0.92",
+                "--value-loss-type",
+                "huber",
+                "--value-clip-eps",
+                "0.2",
+                "--entropy-coef",
+                "0.03",
+                "--entropy-end",
+                "0.005",
+                "--kl-ref-coef",
+                "0.05",
+                "--kl-ref-end",
+                "0.01",
+                "--target-kl",
+                "0.03",
+            ]
+        )
+        self.assertAlmostEqual(args.gamma, 0.995)
+        self.assertAlmostEqual(args.gae_lambda, 0.92)
+        self.assertEqual(args.value_loss_type, "huber")
+        self.assertAlmostEqual(args.value_clip_eps, 0.2)
+        self.assertAlmostEqual(args.entropy_coef, 0.03)
+        self.assertAlmostEqual(args.entropy_end, 0.005)
+        self.assertAlmostEqual(args.kl_ref_coef, 0.05)
+        self.assertAlmostEqual(args.kl_ref_end, 0.01)
+        self.assertAlmostEqual(args.target_kl, 0.03)
+        self.assertIsNone(args.kl_ref_model)
+
+        for bad in (
+            ["--gamma", "1.1"],
+            ["--gae-lambda", "-0.1"],
+            ["--value-loss-type", "l1"],
+            ["--value-clip-eps", "-0.1"],
+            ["--entropy-end", "-0.1"],
+            ["--kl-ref-coef", "-0.1"],
+            ["--kl-ref-end", "-0.1"],
+            ["--target-kl", "-0.1"],
+        ):
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.train_ppo.parse_args(bad)
+
+        # When --kl-ref-coef > 0 and --kl-ref-model omitted, clones initial model weights as frozen ref_model
+        with redirect_stdout(io.StringIO()):
+            _, model, trainer = self.train_ppo._build_trainer_for_args(args)
+        self.assertIsNotNone(trainer.ref_model)
+        self.assertIsNot(trainer.ref_model, model)
+        assert trainer.ref_model is not None
+        for p in trainer.ref_model.parameters():
+            self.assertFalse(p.requires_grad)
+
+        # When --kl-ref-model is specified, loads that checkpoint
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ref_ckpt = Path(tmpdir) / "ref.pt"
+            ref_net = ActorCriticNet(hidden_sizes=(32, 32))
+            save_checkpoint(ref_ckpt, ref_net)
+            args_ckpt = self.train_ppo.parse_args(
+                [
+                    "--hidden-sizes",
+                    "32,32",
+                    "--kl-ref-coef",
+                    "0.04",
+                    "--kl-ref-model",
+                    str(ref_ckpt),
+                    "--device",
+                    "cpu",
+                ]
+            )
+            with redirect_stdout(io.StringIO()):
+                _, _, trainer_ckpt = self.train_ppo._build_trainer_for_args(args_ckpt)
+            self.assertIsNotNone(trainer_ckpt.ref_model)
+            assert trainer_ckpt.ref_model is not None
+            for p_ref, p_loaded in zip(ref_net.parameters(), trainer_ckpt.ref_model.parameters(), strict=True):
+                self.assertTrue(torch.equal(p_ref, p_loaded))
+
+        # Single-port PPOTrainingPlayer annealing & logging for kl_ref and ent_c
+        buf = RolloutBuffer()
+        player = self.train_ppo.PPOTrainingPlayer(
+            trainer=trainer,
+            buffer=buf,
+            rollout_steps=512,
+            total_episodes=100,
+            log_interval=1,
+            save_every=0,
+            entropy_start=0.03,
+            entropy_end=0.01,
+            kl_ref_start=0.05,
+            kl_ref_end=0.01,
+            battle_format="gen1randombattle",
+            server_configuration=LocalhostServerConfiguration,
+            account_configuration=AccountConfiguration("TestSched", None),
+            start_listening=False,
+        )
+        player.episodes_finished = 50
+        player._run_update(last_value=0.0)
+        self.assertAlmostEqual(trainer.config.entropy_coef, 0.02, places=6)
+        self.assertAlmostEqual(trainer.config.kl_ref_coef, 0.03, places=6)
+
+        out = io.StringIO()
+        with (
+            patch("poke_env.player.Player._battle_finished_callback", return_value=None),
+            redirect_stdout(out),
+        ):
+            player._battle_finished_callback(SimpleNamespace(battle_tag="b-sched", won=True))
+        logs = out.getvalue()
+        self.assertIn("kl_ref=", logs)
+        self.assertIn("ent_c=", logs)
+
+    def test_bundle2_cli_flags_build_model_and_config(self) -> None:
+        args = self.train_ppo.parse_args(
+            [
+                "--arch",
+                "transformer",
+                "--hidden-sizes",
+                "64",
+                "--n-heads",
+                "4",
+                "--n-layers",
+                "2",
+                "--attn-pool",
+                "--swiglu",
+                "--aux-heads",
+                "--aux-loss-coef",
+                "0.2",
+                "--device",
+                "cpu",
+            ]
+        )
+        self.assertTrue(args.attn_pool)
+        self.assertTrue(args.swiglu)
+        self.assertTrue(args.aux_heads)
+        self.assertAlmostEqual(args.aux_loss_coef, 0.2)
+
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.train_ppo.parse_args(["--aux-loss-coef", "-0.1"])
+
+        with redirect_stdout(io.StringIO()):
+            _, model, trainer = self.train_ppo._build_trainer_for_args(args)
+        self.assertIsInstance(model, EntityTransformerNet)
+        assert isinstance(model, EntityTransformerNet)
+        self.assertTrue(model.use_attn_pool)
+        self.assertTrue(model.use_swiglu)
+        self.assertTrue(model.use_aux_heads)
+        self.assertAlmostEqual(trainer.config.aux_loss_coef, 0.2)
+
+    def test_team_board_potential_hp_status_clipping_and_terminal(self) -> None:
+        base_state = BattleState(
+            turn=5,
+            my_active=ActivePokemonState(
+                species="starmie",
+                hp_fraction=0.8,
+                types=["water", "psychic"],
+                status=None,
+                boosts={},
+                base_speed=115,
+            ),
+            my_moves=[],
+            my_bench=[
+                BenchPokemonState(
+                    species="chansey",
+                    hp_fraction=0.5,
+                    types=["normal"],
+                    status=None,
+                    fainted=False,
+                    offensive_multiplier=1.0,
+                    defensive_multiplier=1.0,
+                    can_switch=True,
+                )
+            ],
+            opponent_active=ActivePokemonState(
+                species="tauros",
+                hp_fraction=0.8,
+                types=["normal"],
+                status=None,
+                boosts={},
+                base_speed=110,
+            ),
+            opponent_remaining_pokemon=2,
+            force_switch=False,
+            opp_unrevealed_count=0,
+            opponent_bench=[
+                OpponentBenchPokemonState(
+                    species="snorlax",
+                    hp_fraction=0.5,
+                    is_fainted=False,
+                )
+            ],
+        )
+        phi_base = compute_team_board_potential(base_state)
+        self.assertAlmostEqual(phi_base, 0.0, places=6)
+
+        # Higher own bench HP increases team potential (basic potential ignores bench HP)
+        higher_bench_hp = base_state.model_copy(
+            update={
+                "my_bench": [
+                    base_state.my_bench[0].model_copy(update={"hp_fraction": 1.0})
+                ]
+            }
+        )
+        self.assertGreater(compute_team_board_potential(higher_bench_hp), phi_base)
+        self.assertAlmostEqual(
+            compute_board_potential(higher_bench_hp),
+            compute_board_potential(base_state),
+            places=6,
+        )
+
+        # Status on opponent bench increases potential; status on own bench decreases it
+        opp_slept = base_state.model_copy(
+            update={
+                "opponent_bench": [
+                    base_state.opponent_bench[0].model_copy(update={"is_incapacitated": True})
+                ]
+            }
+        )
+        my_para = base_state.model_copy(
+            update={
+                "my_bench": [
+                    base_state.my_bench[0].model_copy(update={"status": "par"})
+                ]
+            }
+        )
+        self.assertGreater(compute_team_board_potential(opp_slept), phi_base)
+        self.assertLess(compute_team_board_potential(my_para), phi_base)
+
+        # Unrevealed opponent mons count as full 1.0 HP
+        with_unrevealed = base_state.model_copy(
+            update={"opponent_remaining_pokemon": 3, "opp_unrevealed_count": 1}
+        )
+        self.assertLess(compute_team_board_potential(with_unrevealed), phi_base)
+
+        # Bounded strictly in [-0.35, 0.35]
+        extreme_high = base_state.model_copy(
+            update={
+                "my_bench": [
+                    base_state.my_bench[0].model_copy(update={"hp_fraction": 1.0})
+                    for _ in range(5)
+                ],
+                "opponent_remaining_pokemon": 1,
+                "opponent_bench": [],
+            }
+        )
+        extreme_low = base_state.model_copy(
+            update={
+                "my_bench": [],
+                "opponent_remaining_pokemon": 6,
+                "opp_unrevealed_count": 5,
+            }
+        )
+        self.assertAlmostEqual(compute_team_board_potential(extreme_high), 0.35, places=6)
+        self.assertAlmostEqual(compute_team_board_potential(extreme_low), -0.35, places=6)
+
+        # Absorbing terminal potential Phi(s_T) = 0.0 holds for team mode
+        r_term = compute_turn_reward(
+            higher_bench_hp,
+            base_state,
+            battle_finished=True,
+            won=True,
+            shaping_weight=1.0,
+            shaping_scale=0.5,
+            pbrs_mode="team",
+        )
+        expected_phi = compute_team_board_potential(higher_bench_hp)
+        self.assertAlmostEqual(r_term, 1.0 + 0.5 * (0.0 - expected_phi), places=6)
+
+        with self.assertRaises(ValueError):
+            compute_turn_reward(base_state, base_state, False, None, pbrs_mode="bad")
+        with self.assertRaises(ValueError):
+            PPOConfig(pbrs_mode="bad")
+
+    def test_value_norm_variance_scaled_value_loss(self) -> None:
+        import copy
+
+        torch.manual_seed(77)
+        base_model = ActorCriticNet(hidden_sizes=(32,))
+        obs = np.random.rand(8, FEATURE_DIM).astype(np.float32)
+        mask = np.array([True, True] + [False] * 7, dtype=bool)
+
+        def _make_buf(reward_scale: float) -> RolloutBuffer:
+            b = RolloutBuffer()
+            for i in range(8):
+                r = reward_scale * (1.0 if i % 2 == 0 else -1.0)
+                b.add(obs[i], mask, 0, -0.7, r, 0.0, i == 7)
+            return b
+
+        t_raw = PPOTrainer(
+            copy.deepcopy(base_model),
+            PPOConfig(epochs=1, batch_size=8, lr=0.0, value_norm=False),
+        )
+        t_norm = PPOTrainer(
+            copy.deepcopy(base_model),
+            PPOConfig(epochs=1, batch_size=8, lr=0.0, value_norm=True),
+        )
+        met_raw = t_raw.update(_make_buf(10.0), last_value=0.0)
+        met_norm = t_norm.update(_make_buf(10.0), last_value=0.0)
+        self.assertEqual(t_norm._ret_count, 8)
+        self.assertGreater(t_norm._ret_var, 1.0)
+        self.assertLess(met_norm["value_loss"], met_raw["value_loss"])
+
+        # Constant returns -> std clamped >= 0.1, finite value_loss
+        b_const = RolloutBuffer()
+        for i in range(4):
+            b_const.add(obs[i], mask, 0, -0.7, 0.0, 0.0, i == 3)
+        t_const = PPOTrainer(
+            copy.deepcopy(base_model),
+            PPOConfig(epochs=1, batch_size=4, lr=0.0, value_norm=True),
+        )
+        met_const = t_const.update(b_const, last_value=0.0)
+        self.assertTrue(math.isfinite(met_const["value_loss"]))
+
+    def test_bundle3_cli_flags_and_nn_opponent(self) -> None:
+        from poke_env import AccountConfiguration, LocalhostServerConfiguration
+        from poke_harness.training.selfplay import SelfPlayPoolPlayer
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            opp_ckpt = Path(tmpdir) / "opp.pt"
+            save_checkpoint(opp_ckpt, ActorCriticNet(hidden_sizes=(32,)))
+
+            args = self.train_ppo.parse_args(
+                [
+                    "--opponent",
+                    f"nn:{opp_ckpt}",
+                    "--pbrs-mode",
+                    "team",
+                    "--value-norm",
+                    "--hidden-sizes",
+                    "32",
+                    "--device",
+                    "cpu",
+                ]
+            )
+            self.assertEqual(args.opponent, f"nn:{opp_ckpt}")
+            self.assertEqual(args.pbrs_mode, "team")
+            self.assertTrue(args.value_norm)
+
+            with redirect_stdout(io.StringIO()):
+                _, _, trainer = self.train_ppo._build_trainer_for_args(args)
+            self.assertEqual(trainer.config.pbrs_mode, "team")
+            self.assertTrue(trainer.config.value_norm)
+
+            opp_player = self.train_ppo.build_opponent(
+                f"nn:{opp_ckpt}",
+                battle_format="gen1randombattle",
+                server_configuration=LocalhostServerConfiguration,
+                account_configuration=AccountConfiguration("TestNNOpp", None),
+                start_listening=False,
+            )
+            self.assertIsInstance(opp_player, SelfPlayPoolPlayer)
+            self.assertTrue(opp_player.deterministic)
+
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.train_ppo.parse_args(["--opponent", "nn:/nonexistent/opp.pt"])
 
 
 if __name__ == "__main__":

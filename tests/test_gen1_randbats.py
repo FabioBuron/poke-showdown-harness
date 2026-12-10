@@ -128,6 +128,26 @@ class TestGen1Randbats(unittest.TestCase):
         b_ditto = compute_belief_features("ditto", set(), opp_pokemon=ditto, my_active=gengar)
         self.assertEqual(b_ditto["expected_unrevealed_max_dmg"], 0.0)
 
+    def test_bench_threat_beliefs_lru_cache_and_mutation_isolation(self) -> None:
+        from poke_harness.core.gen1_randbats import _compute_bench_threat_beliefs_cached
+
+        _compute_bench_threat_beliefs_cached.cache_clear()
+        d1 = compute_bench_threat_beliefs("Mr. Mime", {"Thunder Wave"})
+        info1 = _compute_bench_threat_beliefs_cached.cache_info()
+        self.assertEqual(info1.misses, 1)
+
+        # Mutate returned dict; subsequent call must hit cache and return fresh clean dict
+        d1["prob_para"] = -999.0
+        d1["injected"] = 123.0
+
+        d2 = compute_bench_threat_beliefs("mrmime", {"thunderwave"})
+        info2 = _compute_bench_threat_beliefs_cached.cache_info()
+        self.assertEqual(info2.hits, 1)
+        self.assertEqual(info2.misses, 1)
+        self.assertNotIn("injected", d2)
+        self.assertEqual(d2["prob_para"], 1.0)
+        self.assertIsNot(d1, d2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -24,11 +24,13 @@ from poke_harness.core.gen1_physics import (
     est_max_hp,
     est_stat,
     estimate_move_damage_core,
+    estimate_move_damage_from_pokemon,
     extract_level as _extract_level,
 )
 from poke_harness.core.gen1_randbats import (
     compute_belief_features,
     compute_bench_threat_beliefs,
+    get_species_move_pool,
     normalize_id,
 )
 
@@ -50,6 +52,8 @@ _TRAPPING_EFFECTS = frozenset(
 )
 _LIGHT_SCREEN_EFFECT = getattr(Effect, "LIGHT_SCREEN", None)
 _RECOVERY_MOVE_IDS = frozenset({"recover", "softboiled", "rest"})
+_PARTIAL_TRAP_MOVE_IDS = frozenset({"wrap", "clamp", "firespin", "bind"})
+_POISON_STATUS_MOVE_IDS = frozenset({"poisonpowder", "poisongas", "toxic"})
 
 
 class MoveInfo(BaseModel):
@@ -71,6 +75,9 @@ class MoveInfo(BaseModel):
     kills_opponent: bool = False
     accuracy_weighted_damage: float = 0.0
     pp_fraction: float = 1.0
+    status_move_blocked: bool = False
+    heal_net_gain: float = 0.0
+    is_partial_trap: bool = False
 
 
 class ActivePokemonState(BaseModel):
@@ -116,6 +123,9 @@ class BenchPokemonState(BaseModel):
     is_incapacitated: bool = False
     is_paralyzed: bool = False
     is_burned_or_poisoned: bool = False
+    opp_expected_damage_vs_bench: float = 0.0
+    bench_max_expected_damage_vs_opp: float = 0.0
+    bench_is_safe_pivot: bool = False
 
 
 class OpponentBenchPokemonState(BaseModel):
@@ -799,6 +809,9 @@ def _estimate_move_damage(
         defender_hp_fraction=defender_state.hp_fraction,
         defender_has_reflect=defender_state.has_reflect,
         defender_has_light_screen=defender_state.has_light_screen,
+        attacker_base_speed=(
+            attacker_state.base_speed if attacker_state.base_speed > 0 else None
+        ),
     )
 
 
@@ -861,8 +874,12 @@ def _extract_move_info(
     opponent_active_poke: Pokemon,
     my_active_state: ActivePokemonState,
     opp_active_state: ActivePokemonState,
+    *,
+    opponent_has_sleep: bool = False,
+    opp_max_expected_damage: float = 0.0,
 ) -> MoveInfo:
     move_id = move.id.lower()
+    norm_move_id = normalize_id(move_id)
     move_type = move.type.name.lower() if move.type is not None else "normal"
     category_name = (
         move.category.name.lower()
@@ -885,15 +902,44 @@ def _extract_move_info(
     inflicts_other_status = bool(
         (move.status in {Status.BRN, Status.PSN, Status.TOX, Status.FRZ}) and (not self_target)
     )
-    is_heal = bool((move.heal is not None and move.heal > 0) or move_id == "rest")
+    is_heal = bool((move.heal is not None and move.heal > 0) or norm_move_id == "rest")
     is_self_boost = bool(
         any(v > 0 for v in (move.self_boost or {}).values())
         or (self_target and any(v > 0 for v in (move.boosts or {}).values()))
     )
     has_priority = _move_priority(move) > 0
-    is_self_ko = move_id in {"explosion", "selfdestruct"} or bool(
+    is_self_ko = norm_move_id in {"explosion", "selfdestruct"} or bool(
         getattr(move, "self_destruct", None)
     )
+
+    is_non_self_status = (
+        inflicts_sleep or inflicts_paralyze or inflicts_other_status
+    ) and norm_move_id != "rest"
+    if is_non_self_status:
+        opp_types = set(opp_active_state.types)
+        type_immune = (
+            norm_move_id == "thunderwave" and "ground" in opp_types
+        ) or (norm_move_id in _POISON_STATUS_MOVE_IDS and "poison" in opp_types)
+        status_move_blocked = bool(
+            (opp_active_state.status is not None)
+            or (inflicts_sleep and opponent_has_sleep)
+            or type_immune
+        )
+    else:
+        status_move_blocked = False
+
+    if is_heal:
+        my_hp = _clip01(float(my_active_state.hp_fraction))
+        heal_amount = (1.0 - my_hp) if norm_move_id == "rest" else min(0.5, 1.0 - my_hp)
+        opp_threat_dmg = max(
+            float(opp_max_expected_damage),
+            float(opp_active_state.expected_unrevealed_max_dmg),
+        )
+        heal_net_gain = _clip01(heal_amount - opp_threat_dmg)
+    else:
+        heal_net_gain = 0.0
+
+    is_partial_trap = norm_move_id in _PARTIAL_TRAP_MOVE_IDS
 
     expected_damage = _estimate_move_damage(
         move,
@@ -941,7 +987,94 @@ def _extract_move_info(
         kills_opponent=kills_opponent,
         accuracy_weighted_damage=accuracy_weighted_damage,
         pp_fraction=pp_fraction,
+        status_move_blocked=status_move_blocked,
+        heal_net_gain=heal_net_gain,
+        is_partial_trap=is_partial_trap,
     )
+
+
+def _compute_bench_tactical_metrics(
+    bench_pokemon: Pokemon,
+    opponent_active: Pokemon | None,
+    opp_moves: list[Move],
+    opp_revealed_ids: set[str],
+    opp_active_state: ActivePokemonState,
+    opp_in_priors: bool,
+) -> tuple[float, float]:
+    """Return ``(opp_expected_damage_vs_bench, bench_max_expected_damage_vs_opp)``."""
+    bench_hp = float(bench_pokemon.current_hp_fraction)
+    if bool(bench_pokemon.fainted) or opponent_active is None or bench_hp <= 0.0:
+        return 0.0, 0.0
+
+    revealed_dmg = max(
+        (
+            estimate_move_damage_from_pokemon(
+                m,
+                opponent_active,
+                bench_pokemon,
+                defender_has_reflect=False,
+                defender_has_light_screen=False,
+            )
+            for m in opp_moves
+        ),
+        default=0.0,
+    )
+    if opp_in_priors:
+        bench_beliefs = compute_belief_features(
+            opponent_active.species,
+            opp_revealed_ids,
+            opp_pokemon=opponent_active,
+            my_active=bench_pokemon,
+            my_has_reflect=False,
+            my_has_light_screen=False,
+        )
+        unrevealed_dmg = float(bench_beliefs["expected_unrevealed_max_dmg"])
+    elif len(opp_moves) < 4:
+        bench_stats = bench_pokemon.base_stats or {}
+        bench_as_active = ActivePokemonState(
+            species=bench_pokemon.species,
+            hp_fraction=bench_hp,
+            types=_normalize_types(bench_pokemon),
+            status=_normalize_status(bench_pokemon),
+            boosts={},
+            base_speed=int(bench_stats.get("spe", 80)),
+            base_hp=int(bench_stats.get("hp", 80)),
+            base_atk=int(bench_stats.get("atk", 80)),
+            base_def=int(bench_stats.get("def", 80)),
+            base_spa=int(bench_stats.get("spa", 80)),
+            base_spd=int(bench_stats.get("spd", 80)),
+            level=_extract_level(bench_pokemon),
+            has_reflect=False,
+            has_light_screen=False,
+        )
+        unrevealed_dmg = _estimate_unrevealed_opp_stab_damage(
+            opponent_active,
+            bench_pokemon,
+            opp_active_state,
+            bench_as_active,
+        )
+    else:
+        unrevealed_dmg = 0.0
+
+    opp_expected_damage_vs_bench = _clip01(max(revealed_dmg, unrevealed_dmg))
+
+    bench_moves = (getattr(bench_pokemon, "moves", None) or {}).values()
+    bench_max_expected_damage_vs_opp = _clip01(
+        max(
+            (
+                estimate_move_damage_from_pokemon(
+                    m,
+                    bench_pokemon,
+                    opponent_active,
+                    defender_has_reflect=opp_active_state.has_reflect,
+                    defender_has_light_screen=opp_active_state.has_light_screen,
+                )
+                for m in bench_moves
+            ),
+            default=0.0,
+        )
+    )
+    return opp_expected_damage_vs_bench, bench_max_expected_damage_vs_opp
 
 
 def extract_battle_state(
@@ -982,61 +1115,14 @@ def extract_battle_state(
     )
     opp_active_state = opp_active_state.model_copy(update=opp_beliefs)
 
-    my_moves = [
-        _extract_move_info(
-            move,
-            my_active,
-            opponent_active,
-            my_active_state,
-            opp_active_state,
-        )
-        for move in battle.available_moves
-    ]
-
-    opp_spe = _effective_speed(opp_active_state)
-
-    available_switches = list(battle.available_switches)
-    available_switch_ids = {id(p) for p in available_switches}
-    ordered_bench: list[Pokemon] = list(available_switches)
-    for bench_pokemon in battle.team.values():
-        if bench_pokemon is my_active or id(bench_pokemon) in available_switch_ids:
-            continue
-        ordered_bench.append(bench_pokemon)
-
-    my_bench: list[BenchPokemonState] = []
-    for bench_pokemon in ordered_bench:
-        offensive_mult, defensive_mult = compute_bench_multipliers(
-            bench_pokemon,
-            opponent_active,
-        )
-        bench_base_spe = int((bench_pokemon.base_stats or {}).get("spe", 0))
-        bench_level = _extract_level(bench_pokemon)
-        bench_spe = est_stat(bench_base_spe, bench_level) * (
-            0.25 if bench_pokemon.status == Status.PAR else 1.0
-        )
-        if bench_spe > opp_spe:
-            bench_outspeeds = 1.0
-        elif bench_spe < opp_spe:
-            bench_outspeeds = 0.0
-        else:
-            bench_outspeeds = 0.5
-
-        my_bench.append(
-            BenchPokemonState(
-                species=bench_pokemon.species,
-                hp_fraction=float(bench_pokemon.current_hp_fraction),
-                types=_normalize_types(bench_pokemon),
-                status=_normalize_status(bench_pokemon),
-                fainted=bool(bench_pokemon.fainted),
-                offensive_multiplier=float(offensive_mult),
-                defensive_multiplier=float(defensive_mult),
-                can_switch=id(bench_pokemon) in available_switch_ids,
-                bench_outspeeds=bench_outspeeds,
-                is_incapacitated=bench_pokemon.status in (Status.SLP, Status.FRZ),
-                is_paralyzed=bench_pokemon.status == Status.PAR,
-                is_burned_or_poisoned=bench_pokemon.status in {Status.BRN, Status.PSN, Status.TOX},
-            )
-        )
+    opponent_has_sleep = any(
+        (not p.fainted) and (p.status == Status.SLP)
+        for p in battle.opponent_team.values()
+    )
+    opponent_has_freeze = any(
+        (not p.fainted) and (p.status == Status.FRZ)
+        for p in battle.opponent_team.values()
+    )
 
     opp_max_expected_damage = max(
         (
@@ -1069,6 +1155,87 @@ def extract_battle_state(
     opp_has_revealed_status = any(
         m.status in (Status.SLP, Status.PAR) and not _is_self_target(m) for m in opp_moves
     )
+
+    my_moves = [
+        _extract_move_info(
+            move,
+            my_active,
+            opponent_active,
+            my_active_state,
+            opp_active_state,
+            opponent_has_sleep=opponent_has_sleep,
+            opp_max_expected_damage=opp_max_expected_damage,
+        )
+        for move in battle.available_moves
+    ]
+
+    opp_spe = _effective_speed(opp_active_state)
+    opp_in_priors = bool(get_species_move_pool(opponent_active.species))
+
+    available_switches = list(battle.available_switches)
+    available_switch_ids = {id(p) for p in available_switches}
+    ordered_bench: list[Pokemon] = list(available_switches)
+    for bench_pokemon in battle.team.values():
+        if bench_pokemon is my_active or id(bench_pokemon) in available_switch_ids:
+            continue
+        ordered_bench.append(bench_pokemon)
+
+    my_bench: list[BenchPokemonState] = []
+    for bench_pokemon in ordered_bench:
+        offensive_mult, defensive_mult = compute_bench_multipliers(
+            bench_pokemon,
+            opponent_active,
+        )
+        bench_base_spe = int((bench_pokemon.base_stats or {}).get("spe", 0))
+        bench_level = _extract_level(bench_pokemon)
+        bench_spe = est_stat(bench_base_spe, bench_level) * (
+            0.25 if bench_pokemon.status == Status.PAR else 1.0
+        )
+        if bench_spe > opp_spe:
+            bench_outspeeds = 1.0
+        elif bench_spe < opp_spe:
+            bench_outspeeds = 0.0
+        else:
+            bench_outspeeds = 0.5
+
+        opp_dmg_vs_bench, bench_dmg_vs_opp = _compute_bench_tactical_metrics(
+            bench_pokemon,
+            opponent_active,
+            opp_moves,
+            opp_revealed_ids,
+            opp_active_state,
+            opp_in_priors,
+        )
+        bench_hp = float(bench_pokemon.current_hp_fraction)
+        bench_fainted = bool(bench_pokemon.fainted)
+        bench_can_switch = id(bench_pokemon) in available_switch_ids
+        bench_is_incapacitated = bench_pokemon.status in (Status.SLP, Status.FRZ)
+        bench_is_safe_pivot = (
+            (not bench_fainted)
+            and bench_can_switch
+            and (not bench_is_incapacitated)
+            and (opp_dmg_vs_bench < bench_hp * 0.45)
+        )
+
+        my_bench.append(
+            BenchPokemonState(
+                species=bench_pokemon.species,
+                hp_fraction=bench_hp,
+                types=_normalize_types(bench_pokemon),
+                status=_normalize_status(bench_pokemon),
+                fainted=bench_fainted,
+                offensive_multiplier=float(offensive_mult),
+                defensive_multiplier=float(defensive_mult),
+                can_switch=bench_can_switch,
+                bench_outspeeds=bench_outspeeds,
+                is_incapacitated=bench_is_incapacitated,
+                is_paralyzed=bench_pokemon.status == Status.PAR,
+                is_burned_or_poisoned=bench_pokemon.status in {Status.BRN, Status.PSN, Status.TOX},
+                opp_expected_damage_vs_bench=opp_dmg_vs_bench,
+                bench_max_expected_damage_vs_opp=bench_dmg_vs_opp,
+                bench_is_safe_pivot=bench_is_safe_pivot,
+            )
+        )
 
     raw_opp_bench = [
         p for p in battle.opponent_team.values() if p is not opponent_active
@@ -1124,15 +1291,6 @@ def extract_battle_state(
         any(raw_force_switch)
         if isinstance(raw_force_switch, list)
         else bool(raw_force_switch)
-    )
-
-    opponent_has_sleep = any(
-        (not p.fainted) and (p.status == Status.SLP)
-        for p in battle.opponent_team.values()
-    )
-    opponent_has_freeze = any(
-        (not p.fainted) and (p.status == Status.FRZ)
-        for p in battle.opponent_team.values()
     )
 
     my_spe = _effective_speed(my_active_state)

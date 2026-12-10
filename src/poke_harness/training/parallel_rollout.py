@@ -115,6 +115,9 @@ def extract_model_spec(model: PolicyNet) -> dict[str, Any]:
             "use_privileged_critic": model.use_privileged_critic,
             "priv_slots": model.priv_slots,
             "priv_dim": model.priv_dim,
+            "use_attn_pool": model.use_attn_pool,
+            "use_swiglu": model.use_swiglu,
+            "use_aux_heads": model.use_aux_heads,
         }
     if isinstance(model, SlotActorCriticNet):
         return {
@@ -161,6 +164,9 @@ def build_model_from_spec(spec: dict[str, Any], device: str = "cpu") -> PolicyNe
             use_privileged_critic=spec.get("use_privileged_critic", False),
             priv_slots=spec["priv_slots"],
             priv_dim=spec["priv_dim"],
+            use_attn_pool=spec.get("use_attn_pool", False),
+            use_swiglu=spec.get("use_swiglu", False),
+            use_aux_heads=spec.get("use_aux_heads", False),
         ).to(device)
     if arch == "slot":
         return SlotActorCriticNet(
@@ -328,11 +334,13 @@ class RolloutWorkerPlayer(Player):
         model: PolicyNet,
         *,
         shaping_weight: float = 1.0,
+        pbrs_mode: str = "basic",
         **kwargs: Any,
     ) -> None:
         self.model = model
         self.model.eval()
         self.shaping_weight = float(shaping_weight)
+        self.pbrs_mode = str(pbrs_mode)
         self.current_pbrs_scale = 1.0
         self._current_opponent: Player | None = None
         self._pending: dict[
@@ -385,6 +393,7 @@ class RolloutWorkerPlayer(Player):
                 won=None,
                 shaping_weight=self.shaping_weight,
                 shaping_scale=self.current_pbrs_scale,
+                pbrs_mode=self.pbrs_mode,
             )
             self._trajectories.setdefault(battle.battle_tag, []).append(
                 (
@@ -403,7 +412,7 @@ class RolloutWorkerPlayer(Player):
             return self.choose_random_move(battle)
 
         self.model.eval()
-        with torch.no_grad():
+        with torch.inference_mode():
             obs_t = torch.as_tensor(obs, dtype=torch.float32).unsqueeze(0)
             priv_obs_t = torch.as_tensor(priv_obs, dtype=torch.float32).unsqueeze(0)
             mask_t = torch.as_tensor(mask, dtype=torch.bool).unsqueeze(0)
@@ -453,6 +462,7 @@ class RolloutWorkerPlayer(Player):
                     won=battle.won,
                     shaping_weight=self.shaping_weight,
                     shaping_scale=self.current_pbrs_scale,
+                    pbrs_mode=self.pbrs_mode,
                 )
                 traj.append(
                     (
@@ -562,6 +572,7 @@ def showdown_rollout_worker(
         rollout_player = RolloutWorkerPlayer(
             model=model,
             shaping_weight=float(config["shaping_weight"]),
+            pbrs_mode=str(config.get("pbrs_mode", "basic")),
             battle_format=battle_format,
             server_configuration=server_config,
             account_configuration=tr_acc,
@@ -597,6 +608,25 @@ def showdown_rollout_worker(
             )
         elif opponent_mode == "heuristic":
             fixed_opponent = SimpleHeuristicsPlayer(
+                battle_format=battle_format,
+                server_configuration=server_config,
+                account_configuration=op1_acc,
+                max_concurrent_battles=max_concurrent,
+            )
+        elif opponent_mode.startswith("nn:"):
+            opp_ckpt_path = opponent_mode[len("nn:") :]
+            if not opp_ckpt_path or not Path(opp_ckpt_path).is_file():
+                raise ValueError(
+                    f"NN opponent checkpoint not found: {opp_ckpt_path!r}"
+                )
+            opp_model = load_checkpoint(opp_ckpt_path, device="cpu")
+            opp_model.eval()
+            for param in opp_model.parameters():
+                param.requires_grad_(False)
+            fixed_opponent = SelfPlayPoolPlayer(
+                model=opp_model,
+                deterministic=True,
+                device="cpu",
                 battle_format=battle_format,
                 server_configuration=server_config,
                 account_configuration=op1_acc,
@@ -721,6 +751,10 @@ class ParallelRolloutCoordinator:
         min_lr: float | None = None,
         pbrs_start: float = 1.0,
         pbrs_end: float = 1.0,
+        entropy_start: float | None = None,
+        entropy_end: float | None = None,
+        kl_ref_start: float | None = None,
+        kl_ref_end: float | None = None,
         selfplay_chunk: int = 100,
         anchor_prob: float = 0.25,
         snapshot_every: int = 500,
@@ -743,6 +777,10 @@ class ParallelRolloutCoordinator:
         self.rollout_steps = int(rollout_steps)
         self.max_concurrent = int(max_concurrent)
         self.opponent = str(opponent)
+        if self.opponent.startswith("nn:"):
+            opp_ckpt = self.opponent[len("nn:") :]
+            if not opp_ckpt or not Path(opp_ckpt).is_file():
+                raise ValueError(f"NN opponent checkpoint not found: {opp_ckpt!r}")
         self.save_path = Path(save_path)
         self.save_every = int(save_every)
         self.backup_dir = backup_dir
@@ -754,6 +792,14 @@ class ParallelRolloutCoordinator:
         self.pbrs_start = float(pbrs_start)
         self.pbrs_end = float(pbrs_end)
         self.current_pbrs_scale = self.pbrs_start
+        self.entropy_start = float(
+            trainer.config.entropy_coef if entropy_start is None else entropy_start
+        )
+        self.entropy_end = None if entropy_end is None else float(entropy_end)
+        self.kl_ref_start = float(
+            trainer.config.kl_ref_coef if kl_ref_start is None else kl_ref_start
+        )
+        self.kl_ref_end = None if kl_ref_end is None else float(kl_ref_end)
         self.selfplay_chunk = int(selfplay_chunk)
         self.anchor_prob = float(anchor_prob)
         self.snapshot_every = int(snapshot_every)
@@ -794,6 +840,9 @@ class ParallelRolloutCoordinator:
             "value_loss": 0.0,
             "entropy": 0.0,
             "total_loss": 0.0,
+            "kl_ref": 0.0,
+            "approx_kl": 0.0,
+            "aux_loss": 0.0,
         }
 
         self.pool: SnapshotPool | None = None
@@ -834,8 +883,25 @@ class ParallelRolloutCoordinator:
         self.current_lr = float(lr)
         return self.current_lr
 
-    def _run_update(self) -> dict[str, float]:
+    def _apply_schedules(self) -> None:
         self._apply_linear_lr()
+        if self.entropy_end is not None:
+            self.trainer.config.entropy_coef = compute_linear_scale(
+                self.entropy_start,
+                self.entropy_end,
+                self.episodes_finished,
+                self.total_episodes,
+            )
+        if self.kl_ref_end is not None:
+            self.trainer.config.kl_ref_coef = compute_linear_scale(
+                self.kl_ref_start,
+                self.kl_ref_end,
+                self.episodes_finished,
+                self.total_episodes,
+            )
+
+    def _run_update(self) -> dict[str, float]:
+        self._apply_schedules()
         metrics = self.trainer.update(self.buffer, last_value=0.0)
         self.buffer.clear()
         self.last_metrics = metrics
@@ -910,9 +976,30 @@ class ParallelRolloutCoordinator:
             )
         else:
             selfplay_metrics = ""
+        kl_ref_metric = (
+            f"kl_ref={self.last_metrics.get('kl_ref', 0.0):.4f} | "
+            if (
+                self.trainer.config.kl_ref_coef > 0.0
+                or self.last_metrics.get("kl_ref", 0.0) > 0.0
+            )
+            else ""
+        )
+        ent_c_metric = (
+            f"ent_c={self.trainer.config.entropy_coef:.4f} | "
+            if self.entropy_end is not None
+            else ""
+        )
         pbrs_metric = (
             f"pbrs={self.current_pbrs_scale:.2f} | "
             if (self.opponent == "selfplay" or self.pbrs_start != self.pbrs_end)
+            else ""
+        )
+        aux_metric = (
+            f"aux_loss={self.last_metrics.get('aux_loss', 0.0):.4f} | "
+            if (
+                self.trainer.config.aux_loss_coef > 0.0
+                or self.last_metrics.get("aux_loss", 0.0) > 0.0
+            )
             else ""
         )
         print(
@@ -923,6 +1010,9 @@ class ParallelRolloutCoordinator:
             f"policy_loss={self.last_metrics['policy_loss']:.4f} | "
             f"value_loss={self.last_metrics['value_loss']:.4f} | "
             f"entropy={self.last_metrics['entropy']:.4f} | "
+            f"{kl_ref_metric}"
+            f"{aux_metric}"
+            f"{ent_c_metric}"
             f"{pbrs_metric}"
             f"lr={self.current_lr:.2e} | "
             f"updates={self.updates_completed} | "
@@ -977,6 +1067,7 @@ class ParallelRolloutCoordinator:
                     "battle_format": self.battle_format,
                     "selfplay_deterministic": self.selfplay_deterministic,
                     "shaping_weight": self.trainer.config.shaping_weight,
+                    "pbrs_mode": self.trainer.config.pbrs_mode,
                 }
                 proc = ctx.Process(
                     target=self.worker_target,
@@ -1079,49 +1170,59 @@ class ParallelRolloutCoordinator:
                     if self.pool is not None and snap_tag is not None:
                         self.pool.record_chunk(snap_tag, wins, games)
 
-                    self.current_pbrs_scale = compute_linear_scale(
-                        self.pbrs_start,
-                        self.pbrs_end,
-                        self.episodes_finished,
-                        self.total_episodes,
+                self.current_pbrs_scale = compute_linear_scale(
+                    self.pbrs_start,
+                    self.pbrs_end,
+                    self.episodes_finished,
+                    self.total_episodes,
+                )
+
+                if len(self.buffer) >= self.rollout_steps:
+                    self._run_update()
+                    cpu_state_dict = clone_state_dict_cpu(
+                        self.trainer.model.state_dict()
                     )
 
-                    if len(self.buffer) >= self.rollout_steps:
-                        self._run_update()
-                        cpu_state_dict = clone_state_dict_cpu(
-                            self.trainer.model.state_dict()
-                        )
-
-                    if self.pool is not None:
-                        while (
-                            self.episodes_finished >= next_snapshot_ep
-                            and next_snapshot_ep < self.total_episodes
-                        ):
-                            new_tag = f"ep{self.episodes_finished}"
-                            self.pool.add(cpu_state_dict, tag=new_tag)
-                            print(
-                                f"[Self-Play] Added snapshot '{new_tag}' to pool "
-                                f"(size={len(self.pool)}/{self.pool_size}).",
-                                flush=True,
-                            )
-                            next_snapshot_ep += self.snapshot_every
-
-                    saved_milestone = False
-                    if self.save_every > 0 and self.episodes_finished >= next_save_ep:
-                        save_checkpoint(self.save_path, self.trainer.model)
-                        atomic_backup_checkpoint(self.save_path, self.backup_dir)
-                        saved_milestone = True
-                        while next_save_ep <= self.episodes_finished:
-                            next_save_ep += self.save_every
-
-                    if (
-                        self.episodes_finished >= next_log_ep
-                        or saved_milestone
-                        or self.episodes_finished >= self.total_episodes
+                if self.pool is not None:
+                    while (
+                        self.episodes_finished >= next_snapshot_ep
+                        and next_snapshot_ep < self.total_episodes
                     ):
-                        self._log_progress(start_time, saved_milestone)
-                        while next_log_ep <= self.episodes_finished:
-                            next_log_ep += self.log_interval
+                        new_tag = f"ep{self.episodes_finished}"
+                        self.pool.add(cpu_state_dict, tag=new_tag)
+                        print(
+                            f"[Self-Play] Added snapshot '{new_tag}' to pool "
+                            f"(size={len(self.pool)}/{self.pool_size}).",
+                            flush=True,
+                        )
+                        next_snapshot_ep += self.snapshot_every
+
+                saved_milestone = False
+                if self.save_every > 0 and self.episodes_finished >= next_save_ep:
+                    save_checkpoint(self.save_path, self.trainer.model)
+                    atomic_backup_checkpoint(self.save_path, self.backup_dir)
+                    if self.backup_dir is not None:
+                        milestone_name = (
+                            f"{self.save_path.stem}_ep{self.episodes_finished}"
+                            f"{self.save_path.suffix}"
+                        )
+                        atomic_backup_checkpoint(
+                            self.save_path,
+                            self.backup_dir,
+                            dest_name=milestone_name,
+                        )
+                    saved_milestone = True
+                    while next_save_ep <= self.episodes_finished:
+                        next_save_ep += self.save_every
+
+                if (
+                    self.episodes_finished >= next_log_ep
+                    or saved_milestone
+                    or self.episodes_finished >= self.total_episodes
+                ):
+                    self._log_progress(start_time, saved_milestone)
+                    while next_log_ep <= self.episodes_finished:
+                        next_log_ep += self.log_interval
 
                 for w in workers:
                     if not w.busy and self.episodes_dispatched < self.total_episodes:
