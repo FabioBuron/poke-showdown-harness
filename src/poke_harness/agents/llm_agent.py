@@ -39,6 +39,8 @@ def _sanitize_error(exc: BaseException) -> str:
         "GEMINI_API_KEY",
         "OPENAI_API_KEY",
         "OPENROUTER_API_KEY",
+        "NVIDIA_API_KEY",
+        "GROQ_API_KEY",
         "ANTHROPIC_API_KEY",
         "DEEPSEEK_API_KEY",
     ):
@@ -411,6 +413,47 @@ def _extract_cached_tokens(usage: Any) -> int:
     return 0
 
 
+_DEFAULT_NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
+
+
+def _resolve_model_and_settings(
+    model_name: str | Model,
+    *,
+    cache_friendly: bool,
+) -> tuple[str | Model, ModelSettings | None]:
+    """Resolve provider prefixes (including NVIDIA NIM) into a PydanticAI model and settings."""
+    if isinstance(model_name, str) and model_name.startswith("google-gla:gemma"):
+        model_name = "google:" + model_name.removeprefix("google-gla:")
+
+    if isinstance(model_name, str) and model_name.startswith(("nvidia:", "nim:")):
+        nim_model_id = model_name.split(":", 1)[1].strip()
+        if not nim_model_id:
+            raise ValueError(
+                f"Invalid NVIDIA NIM model specifier '{model_name}': expected 'nvidia:<model_id>'."
+            )
+        api_key = os.environ.get("NVIDIA_API_KEY", "").strip()
+        if not api_key:
+            raise ValueError("NVIDIA_API_KEY must be set to use NVIDIA NIM models.")
+        base_url = os.environ.get("NVIDIA_BASE_URL", _DEFAULT_NVIDIA_BASE_URL).strip()
+        from pydantic_ai.models.openai import OpenAIChatModel
+        from pydantic_ai.providers.openai import OpenAIProvider
+
+        nim_model = OpenAIChatModel(
+            nim_model_id,
+            provider=OpenAIProvider(base_url=base_url, api_key=api_key),
+        )
+        nim_settings = ModelSettings(
+            timeout=25.0,
+            max_tokens=256,
+            temperature=0.0,
+            extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+        )
+        return nim_model, nim_settings
+
+    agent_settings = ModelSettings(cache={"messages": False}) if cache_friendly else None
+    return model_name, agent_settings
+
+
 class TurnDecision(BaseModel):
     """Structured turn decision returned by the PydanticAI agent."""
 
@@ -475,10 +518,13 @@ class LLMHarnessPlayer(HarnessPlayer):
         self._worker_loop: asyncio.AbstractEventLoop | None = None
         super().__init__(agent_name=agent_name, metrics_store=metrics_store, **kwargs)
 
-        agent_settings = ModelSettings(cache={"messages": False}) if self.cache_friendly else None
+        resolved_model, agent_settings = _resolve_model_and_settings(
+            model_name,
+            cache_friendly=self.cache_friendly,
+        )
         resolved_output_type: Any = PromptedOutput(TurnDecision) if self.prompted_output else TurnDecision
         self.agent: Agent[TurnDeps, TurnDecision] = Agent(
-            model=model_name,
+            model=resolved_model,
             deps_type=TurnDeps,
             output_type=resolved_output_type,
             retries=retries,

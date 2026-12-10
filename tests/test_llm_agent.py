@@ -32,6 +32,7 @@ from poke_harness.agents.llm_agent import (
     AsyncRateLimiter,
     LLMHarnessPlayer,
     _extract_cached_tokens,
+    _sanitize_error,
     estimate_token_count,
     get_system_prompt,
     serialize_state_for_llm,
@@ -919,3 +920,48 @@ class TestLLMHarnessPlayer(unittest.TestCase):
             )
             self.addCleanup(gemma_player.close)
         self.assertEqual(gemma_player.model_name, "google:gemma-4-31b-it")
+
+    def test_nvidia_nim_provider_resolution_and_secret_masking(self) -> None:
+        from pydantic_ai.models.openai import OpenAIChatModel
+
+        with patch.dict("os.environ", {}, clear=True):
+            with self.assertRaises(ValueError):
+                LLMHarnessPlayer(
+                    agent_name="nim-missing-key",
+                    metrics_store=self.store,
+                    model_name="nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b",
+                    start_listening=False,
+                )
+
+        with patch.dict(
+            "os.environ",
+            {"NVIDIA_API_KEY": "nvapi-secret-value", "GROQ_API_KEY": "gsk_secret_value"},
+            clear=True,
+        ):
+            nim_player = LLMHarnessPlayer(
+                agent_name="nim-test",
+                metrics_store=self.store,
+                model_name="nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b",
+                start_listening=False,
+            )
+            self.addCleanup(nim_player.close)
+            self.assertIsInstance(nim_player.agent.model, OpenAIChatModel)
+            self.assertEqual(
+                nim_player.agent.model.model_name,
+                "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            )
+            self.assertEqual(
+                nim_player.agent.model.base_url.rstrip("/"),
+                "https://integrate.api.nvidia.com/v1",
+            )
+            self.assertEqual(
+                (nim_player.agent.model_settings or {}).get("extra_body"),
+                {"chat_template_kwargs": {"enable_thinking": False}},
+            )
+
+            sanitized = _sanitize_error(
+                RuntimeError("boom nvapi-secret-value and gsk_secret_value failed")
+            )
+            self.assertNotIn("nvapi-secret-value", sanitized)
+            self.assertNotIn("gsk_secret_value", sanitized)
+            self.assertIn("***", sanitized)
