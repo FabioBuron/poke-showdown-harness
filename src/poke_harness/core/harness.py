@@ -52,6 +52,9 @@ class HarnessPlayer(Player):
         self.metrics_store = metrics_store
         self.opponent_name = opponent_name
         self._battle_started_at: dict[str, datetime] = {}
+        self.total_turns_played: int = 0
+        self.total_latency_ms: float = 0.0
+        self.total_fallbacks_count: int = 0
         super().__init__(**kwargs)
 
     def select_action(
@@ -104,6 +107,10 @@ class HarnessPlayer(Player):
         order, chosen_action, used_fallback = self._resolve_order(
             battle, decision, legal_ids
         )
+        self.total_turns_played += 1
+        self.total_latency_ms += latency_ms
+        if used_fallback:
+            self.total_fallbacks_count += 1
 
         if self.metrics_store is not None:
             self.metrics_store.log_turn(

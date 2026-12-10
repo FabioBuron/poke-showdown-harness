@@ -6,14 +6,20 @@ import asyncio
 import json
 import logging
 import os
+import random
+import re
 import time
+from collections.abc import Awaitable, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from functools import lru_cache
 from typing import Any
 
 from pydantic import BaseModel, Field
-from pydantic_ai import Agent, ModelRetry, RunContext, UnexpectedModelBehavior
+from pydantic_ai import Agent, ModelRetry, PromptedOutput, RunContext, UnexpectedModelBehavior
+from pydantic_ai.exceptions import ModelRateLimitError
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
 
@@ -32,6 +38,7 @@ def _sanitize_error(exc: BaseException) -> str:
         "GOOGLE_API_KEY",
         "GEMINI_API_KEY",
         "OPENAI_API_KEY",
+        "OPENROUTER_API_KEY",
         "ANTHROPIC_API_KEY",
         "DEEPSEEK_API_KEY",
     ):
@@ -39,6 +46,155 @@ def _sanitize_error(exc: BaseException) -> str:
         if secret:
             msg = msg.replace(secret, "***")
     return msg
+
+
+class AsyncRateLimiter:
+    """Coroutine-safe RPM rate limiter enforcing minimum spacing between LLM calls."""
+
+    def __init__(
+        self,
+        max_rpm: float,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        sleep_fn: Callable[[float], Awaitable[Any]] | None = None,
+    ) -> None:
+        if max_rpm <= 0:
+            raise ValueError(f"max_rpm must be > 0, got {max_rpm}")
+        self.max_rpm = float(max_rpm)
+        self.min_interval = 60.0 / self.max_rpm
+        self._clock = clock
+        self._sleep_fn = sleep_fn
+        self._lock: asyncio.Lock | None = None
+        self._lock_loop: asyncio.AbstractEventLoop | None = None
+        self._last_request_at: float | None = None
+
+    def _get_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._lock is None or self._lock_loop is not loop:
+            self._lock = asyncio.Lock()
+            self._lock_loop = loop
+        return self._lock
+
+    async def acquire(self) -> float:
+        """Wait until the minimum inter-request interval has elapsed and record this request."""
+        async with self._get_lock():
+            now = float(self._clock())
+            slept = 0.0
+            if self._last_request_at is not None:
+                remaining = self.min_interval - (now - self._last_request_at)
+                if remaining > 0.0:
+                    sleeper = self._sleep_fn or asyncio.sleep
+                    await sleeper(remaining)
+                    slept = remaining
+            self._last_request_at = max(float(self._clock()), now + slept)
+            return slept
+
+
+def _iter_exception_chain(exc: BaseException) -> Iterator[BaseException]:
+    """Yield ``exc`` and any chained causes/contexts without cycling."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        yield cur
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+
+
+def _is_rate_limit_error(exc: BaseException) -> bool:
+    """Return True if an exception or its cause represents an HTTP 429 / rate limit."""
+    for cur in _iter_exception_chain(exc):
+        if isinstance(cur, ModelRateLimitError):
+            return True
+        if getattr(cur, "status_code", None) == 429 or getattr(cur, "code", None) == 429:
+            return True
+        response = getattr(cur, "response", None)
+        if response is not None and getattr(response, "status_code", None) == 429:
+            return True
+        type_name = type(cur).__name__.lower()
+        if "ratelimit" in type_name:
+            return True
+        msg = str(cur).lower()
+        if (
+            re.search(r"\b429\b", msg)
+            or "too many requests" in msg
+            or "resource_exhausted" in msg
+            or "rate_limit" in msg
+            or "rate limit" in msg
+        ):
+            return True
+    return False
+
+
+def _parse_retry_after_header(value: Any) -> float | None:
+    """Parse a numeric or HTTP-date ``Retry-After`` value into seconds."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return max(0.0, float(value))
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt - datetime.now(timezone.utc)).total_seconds()
+        return max(0.0, delta)
+    except Exception:
+        return None
+
+
+def _extract_retry_after_seconds(exc: BaseException) -> float | None:
+    """Extract a provider-requested retry delay (``Retry-After`` / ``retryDelay``) if present."""
+    for cur in _iter_exception_chain(exc):
+        retry_after_attr = getattr(cur, "retry_after", None)
+        parsed = _parse_retry_after_header(retry_after_attr)
+        if parsed is not None:
+            return parsed
+
+        for container in (cur, getattr(cur, "response", None)):
+            headers = getattr(container, "headers", None)
+            if headers is not None:
+                try:
+                    items = headers.items()
+                except Exception:
+                    items = ()
+                for k, v in items:
+                    if str(k).lower() == "retry-after":
+                        parsed = _parse_retry_after_header(v)
+                        if parsed is not None:
+                            return parsed
+
+        msg = str(cur)
+        for pattern in (
+            r"retry\s+in\s+(\d+(?:\.\d+)?)s",
+            r'"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"',
+        ):
+            match = re.search(pattern, msg, re.IGNORECASE)
+            if match:
+                return max(0.0, float(match.group(1)))
+    return None
+
+
+def _compute_rate_limit_backoff(
+    attempt: int,
+    retry_after: float | None = None,
+    *,
+    base_seconds: float = 5.0,
+    max_seconds: float = 60.0,
+    jitter_fn: Callable[[float, float], float] = random.uniform,
+) -> float:
+    """Compute exponential backoff with jitter (5s, 10s, 20s, 40s, 60s), honoring Retry-After."""
+    exp_delay = min(max_seconds, base_seconds * (2 ** max(0, int(attempt))))
+    if retry_after is not None and retry_after > 0.0:
+        jitter = max(0.0, float(jitter_fn(0.0, min(1.0, float(retry_after) * 0.1))))
+        return float(retry_after) + jitter
+    jitter = max(0.0, float(jitter_fn(0.0, min(2.0, exp_delay * 0.2))))
+    return exp_delay + jitter
 
 LLM_EXCLUDED_MOVE_FIELDS: frozenset[str] = frozenset(
     {
@@ -281,28 +437,47 @@ class LLMHarnessPlayer(HarnessPlayer):
         retry_wait_seconds: float = 1.5,
         api_retry_attempts: int = 1,
         cache_friendly: bool = True,
+        max_rpm: float | None = None,
+        max_rate_limit_retries: int = 5,
+        prompted_output: bool = False,
         **kwargs: Any,
     ) -> None:
+        if max_rpm is not None and max_rpm <= 0:
+            raise ValueError(f"max_rpm must be > 0, got {max_rpm}")
+        if max_rate_limit_retries < 0:
+            raise ValueError(f"max_rate_limit_retries must be >= 0, got {max_rate_limit_retries}")
+
         self.model_name = model_name
         self.retries = retries
         self.retry_wait_seconds = retry_wait_seconds
         self.api_retry_attempts = api_retry_attempts
         self.cache_friendly = bool(cache_friendly)
+        self.max_rpm = float(max_rpm) if max_rpm is not None else None
+        self.max_rate_limit_retries = int(max_rate_limit_retries)
+        self.prompted_output = bool(prompted_output)
         self._system_prompt = get_system_prompt(self.cache_friendly)
+        self._rate_limiter: AsyncRateLimiter | None = (
+            AsyncRateLimiter(self.max_rpm) if self.max_rpm is not None else None
+        )
+        self._rate_limit_sleep: Callable[[float], Awaitable[Any]] | None = None
+        self._jitter_fn: Callable[[float, float], float] = random.uniform
         self.total_input_tokens: int = 0
         self.total_output_tokens: int = 0
         self.total_cached_tokens: int = 0
         self.total_llm_turns: int = 0
         self.cache_hit_turns: int = 0
+        self.rate_limit_429_count: int = 0
+        self.rate_limit_fatal_count: int = 0
         self._executor: ThreadPoolExecutor | None = None
         self._worker_loop: asyncio.AbstractEventLoop | None = None
         super().__init__(agent_name=agent_name, metrics_store=metrics_store, **kwargs)
 
         agent_settings = ModelSettings(cache={"messages": False}) if self.cache_friendly else None
+        resolved_output_type: Any = PromptedOutput(TurnDecision) if self.prompted_output else TurnDecision
         self.agent: Agent[TurnDeps, TurnDecision] = Agent(
             model=model_name,
             deps_type=TurnDeps,
-            output_type=TurnDecision,
+            output_type=resolved_output_type,
             retries=retries,
             instructions=self._system_prompt,
             model_settings=agent_settings,
@@ -326,7 +501,7 @@ class LLMHarnessPlayer(HarnessPlayer):
         return self._system_prompt
 
     def get_usage_stats(self) -> dict[str, Any]:
-        """Return cumulative token and prompt-cache savings metrics across LLM turns."""
+        """Return cumulative token, prompt-cache, and rate-limit metrics across LLM turns."""
         hit_ratio = (
             self.total_cached_tokens / self.total_input_tokens
             if self.total_input_tokens > 0
@@ -340,14 +515,52 @@ class LLMHarnessPlayer(HarnessPlayer):
             "total_cached_tokens": self.total_cached_tokens,
             "cache_hit_ratio": hit_ratio,
             "cache_friendly": self.cache_friendly,
+            "max_rpm": self.max_rpm,
+            "rate_limit_429_count": self.rate_limit_429_count,
+            "rate_limit_fatal_count": self.rate_limit_fatal_count,
         }
+
+    async def _run_agent_async(self, prompt: str, deps: TurnDeps) -> Any:
+        """Run the PydanticAI agent with async RPM throttling and HTTP 429 exponential backoff."""
+        sleeper = self._rate_limit_sleep or asyncio.sleep
+        for rl_attempt in range(self.max_rate_limit_retries + 1):
+            if self._rate_limiter is not None:
+                await self._rate_limiter.acquire()
+            try:
+                return await self.agent.run(prompt, deps=deps)
+            except Exception as exc:
+                if not _is_rate_limit_error(exc):
+                    raise
+                self.rate_limit_429_count += 1
+                sanitized = _sanitize_error(exc)
+                if rl_attempt < self.max_rate_limit_retries:
+                    retry_after = _extract_retry_after_seconds(exc)
+                    wait_s = _compute_rate_limit_backoff(
+                        rl_attempt,
+                        retry_after,
+                        jitter_fn=self._jitter_fn,
+                    )
+                    logger.warning(
+                        "Rate limit (429) for %s (429-retry %d/%d): %s: %s. "
+                        "Backing off %.2fs.",
+                        self.agent_name,
+                        rl_attempt + 1,
+                        self.max_rate_limit_retries,
+                        type(exc).__name__,
+                        sanitized,
+                        wait_s,
+                    )
+                    await sleeper(wait_s)
+                    continue
+                self.rate_limit_fatal_count += 1
+                raise
 
     def _run_in_worker(self, prompt: str, deps: TurnDeps) -> Any:
         """Bind a persistent event loop on the worker thread and run the agent."""
         if self._worker_loop is None or self._worker_loop.is_closed():
             self._worker_loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self._worker_loop)
-        return self.agent.run_sync(prompt, deps=deps)
+        return self._worker_loop.run_until_complete(self._run_agent_async(prompt, deps))
 
     def _run_agent_sync(self, prompt: str, deps: TurnDeps) -> Any:
         """Run the PydanticAI agent synchronously, safe inside an active asyncio loop."""
@@ -434,6 +647,17 @@ class LLMHarnessPlayer(HarnessPlayer):
                 )
             except (UnexpectedModelBehavior, Exception) as exc:
                 sanitized = _sanitize_error(exc)
+                if _is_rate_limit_error(exc):
+                    logger.warning(
+                        "LLM rate limit (429) for %s (turn %s): %s: %s. "
+                        "Exhausted %d 429 retries; using automatic fallback.",
+                        self.agent_name,
+                        state.turn,
+                        type(exc).__name__,
+                        sanitized,
+                        self.max_rate_limit_retries,
+                    )
+                    break
                 if attempt + 1 < total_attempts:
                     logger.warning(
                         "LLM turn error for %s (turn %s, attempt %d/%d): %s: %s. "

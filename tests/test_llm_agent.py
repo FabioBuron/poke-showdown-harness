@@ -1,20 +1,24 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 import threading
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
 from poke_env.battle import Move, Pokemon
 from poke_env.player.battle_order import BattleOrder
+from pydantic_ai.exceptions import ModelHTTPError, ModelRateLimitError
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
     ModelResponse,
     RetryPromptPart,
+    TextPart,
     ToolCallPart,
     ToolReturnPart,
 )
@@ -25,6 +29,7 @@ from poke_harness.agents.llm_agent import (
     CACHE_FRIENDLY_SYSTEM_PROMPT,
     COMPACT_SYSTEM_PROMPT,
     LLM_EXCLUDED_MOVE_FIELDS,
+    AsyncRateLimiter,
     LLMHarnessPlayer,
     _extract_cached_tokens,
     estimate_token_count,
@@ -663,3 +668,206 @@ class TestLLMHarnessPlayer(unittest.TestCase):
         self.assertEqual(stats["total_cached_tokens"], 1600)
         self.assertAlmostEqual(stats["cache_hit_ratio"], 0.8)
         self.assertTrue(stats["cache_friendly"])
+
+    def test_async_rate_limiter_enforces_18_rpm_spacing_with_simulated_clock(self) -> None:
+        now = 100.0
+        sleeps: list[float] = []
+        call_times: list[float] = []
+
+        def fake_clock() -> float:
+            return now
+
+        async def fake_sleep(seconds: float) -> None:
+            nonlocal now
+            sleeps.append(seconds)
+            now += seconds
+
+        # Direct unit check: rapid acquires sleep exact remaining min_interval; >min_interval sleeps 0.
+        direct_limiter = AsyncRateLimiter(18.0, clock=fake_clock, sleep_fn=fake_sleep)
+
+        async def _exercise_direct() -> tuple[float, float, float]:
+            s1 = await direct_limiter.acquire()
+            s2 = await direct_limiter.acquire()
+            nonlocal now
+            now += 4.0
+            s3 = await direct_limiter.acquire()
+            return s1, s2, s3
+
+        s1, s2, s3 = asyncio.run(_exercise_direct())
+        self.assertEqual(s1, 0.0)
+        self.assertAlmostEqual(s2, 60.0 / 18.0)
+        self.assertEqual(s3, 0.0)
+
+        # End-to-end 3-turn check on LLMHarnessPlayer(max_rpm=18).
+        now = 500.0
+        sleeps.clear()
+
+        def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            call_times.append(now)
+            return _tool_response(info, "move:thunderbolt", "Rate-limited turn.")
+
+        player = LLMHarnessPlayer(
+            agent_name="llm-rpm-test",
+            metrics_store=self.store,
+            model_name=FunctionModel(fn),
+            max_rpm=18.0,
+            start_listening=False,
+        )
+        self.addCleanup(player.close)
+        self.assertIsNotNone(player._rate_limiter)
+        player._rate_limiter = AsyncRateLimiter(18.0, clock=fake_clock, sleep_fn=fake_sleep)
+
+        for turn in (1, 2, 3):
+            player.choose_move(_make_battle(battle_tag="battle-rpm-1", turn=turn))
+
+        self.assertEqual(len(call_times), 3)
+        self.assertGreaterEqual(call_times[1] - call_times[0], (60.0 / 18.0) - 1e-9)
+        self.assertGreaterEqual(call_times[2] - call_times[1], (60.0 / 18.0) - 1e-9)
+        self.assertEqual(len(sleeps), 2)
+        self.assertEqual(player.get_usage_stats()["max_rpm"], 18.0)
+
+    def test_rate_limit_429_retries_with_backoff_and_recovers_without_fallback(self) -> None:
+        calls = 0
+        backoff_waits: list[float] = []
+
+        async def record_sleep(seconds: float) -> None:
+            backoff_waits.append(seconds)
+
+        def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise ModelHTTPError.for_category(
+                    ModelRateLimitError,
+                    status_code=429,
+                    model_name="google-gla:gemma-4-31b-it",
+                    headers={"Retry-After": "7"},
+                )
+            if calls == 2:
+                raise RuntimeError("429 Too Many Requests: quota spike")
+            return _tool_response(info, "move:thunderbolt", "Recovered after 429 backoff.")
+
+        player = LLMHarnessPlayer(
+            agent_name="llm-429-test",
+            metrics_store=self.store,
+            model_name=FunctionModel(fn),
+            retries=1,
+            max_rate_limit_retries=5,
+            start_listening=False,
+        )
+        self.addCleanup(player.close)
+        player._rate_limit_sleep = record_sleep
+        player._jitter_fn = lambda _a, _b: 0.25
+
+        with self.assertLogs("poke_harness.agents.llm_agent", level="WARNING") as logs:
+            order = player.choose_move(_make_battle(battle_tag="battle-429-ok", turn=1))
+
+        self.assertIsInstance(order, BattleOrder)
+        self.assertEqual(calls, 3)
+        self.assertEqual(backoff_waits, [7.25, 10.25])
+        self.assertEqual(player.rate_limit_429_count, 2)
+        self.assertEqual(player.rate_limit_fatal_count, 0)
+        self.assertTrue(any("429-retry" in msg for msg in logs.output))
+
+        rows = self._fetch_turns()
+        self.assertEqual(len(rows), 1)
+        chosen_action, _, used_fallback, _, _ = rows[0]
+        self.assertEqual(chosen_action, "move:thunderbolt")
+        self.assertFalse(used_fallback)
+
+        # Exhausting max_rate_limit_retries falls back gracefully and increments fatal count.
+        exhaust_waits: list[float] = []
+
+        async def record_exhaust_sleep(seconds: float) -> None:
+            exhaust_waits.append(seconds)
+
+        def always_429(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            raise ModelHTTPError.for_category(
+                ModelRateLimitError,
+                status_code=429,
+                model_name="google-gla:gemma-4-31b-it",
+            )
+
+        exhaust_player = LLMHarnessPlayer(
+            agent_name="llm-429-exhaust",
+            metrics_store=self.store,
+            model_name=FunctionModel(always_429),
+            max_rate_limit_retries=2,
+            api_retry_attempts=2,
+            start_listening=False,
+        )
+        self.addCleanup(exhaust_player.close)
+        exhaust_player._rate_limit_sleep = record_exhaust_sleep
+        exhaust_player._jitter_fn = lambda _a, _b: 0.0
+
+        with self.assertLogs("poke_harness.agents.llm_agent", level="WARNING"):
+            exhaust_player.choose_move(_make_battle(battle_tag="battle-429-exhaust", turn=2))
+
+        self.assertEqual(exhaust_waits, [5.0, 10.0])
+        self.assertEqual(exhaust_player.rate_limit_429_count, 3)
+        self.assertEqual(exhaust_player.rate_limit_fatal_count, 1)
+        self.assertTrue(self._fetch_turns()[-1][2])
+
+    def test_prompted_output_parses_plain_json_response_cleanly(self) -> None:
+        def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return ModelResponse(
+                parts=[TextPart('{"action_id": "move:thunderbolt", "reasoning": "Clean KO."}')]
+            )
+
+        player = LLMHarnessPlayer(
+            agent_name="llm-prompted-test",
+            metrics_store=self.store,
+            model_name=FunctionModel(fn),
+            prompted_output=True,
+            start_listening=False,
+        )
+        self.addCleanup(player.close)
+        battle = _make_battle(battle_tag="battle-prompted-json", turn=1)
+        order = player.choose_move(battle)
+        self.assertIs(order.order, battle.available_moves[0])
+        self.assertFalse(self._fetch_turns()[0][2])
+
+    def test_benchmark_cli_parses_llm_rpm_and_max_concurrent(self) -> None:
+        script_path = Path(__file__).resolve().parent.parent / "scripts" / "benchmark.py"
+        spec = importlib.util.spec_from_file_location("benchmark_script_rpm", script_path)
+        assert spec is not None and spec.loader is not None
+        benchmark = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(benchmark)
+
+        args = benchmark.parse_args(
+            [
+                "--model",
+                "google-gla:gemma-4-31b-it",
+                "--opponent",
+                "nn:models/nn_v5_tiny.pt",
+                "--games",
+                "3",
+                "--llm-rpm",
+                "18",
+                "--max-concurrent",
+                "1",
+            ]
+        )
+        self.assertEqual(args.llm_rpm, 18.0)
+        self.assertEqual(args.max_concurrent, 1)
+
+        with self.assertRaises(SystemExit):
+            benchmark.parse_args(["--model", "google-gla:gemma-4-31b-it", "--llm-rpm", "0"])
+        with self.assertRaises(SystemExit):
+            benchmark.parse_args(["--model", "google-gla:gemma-4-31b-it", "--max-concurrent", "0"])
+
+        agent = benchmark.build_agent(
+            "test",
+            agent_name="gemma-test",
+            metrics_store=self.store,
+            opponent_name="nn:nn_v5_tiny.pt",
+            battle_format="gen1randombattle",
+            server_configuration=benchmark.LocalhostServerConfiguration,
+            max_rpm=18.0,
+            start_listening=False,
+        )
+        self.addCleanup(agent.close)
+        assert isinstance(agent, LLMHarnessPlayer)
+        self.assertEqual(agent.max_rpm, 18.0)
+        assert agent._rate_limiter is not None
+        self.assertAlmostEqual(agent._rate_limiter.min_interval, 60.0 / 18.0)
