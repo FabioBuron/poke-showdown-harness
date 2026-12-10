@@ -991,8 +991,12 @@ def _evaluate(
                 kl_div = torch.zeros((), device=logits.device, dtype=logits.dtype)
                 target_actions = b_targets
 
-            value_loss = F.mse_loss(values, b_returns)
-            loss = policy_loss + 0.5 * value_loss
+            if is_distill:
+                value_loss = F.huber_loss(values, b_returns, delta=0.5)
+                loss = policy_loss + 0.25 * value_loss
+            else:
+                value_loss = F.mse_loss(values, b_returns)
+                loss = policy_loss + 0.5 * value_loss
 
             masked_logits = logits.masked_fill(~b_masks, -1e9)
             preds = masked_logits.argmax(dim=-1)
@@ -1109,9 +1113,12 @@ def main(argv: list[str] | None = None) -> None:
         ).to(device)
     else:
         model = SlotActorCriticNet(hidden_dim=args.hidden_dim).to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=max(1, args.epochs), eta_min=args.lr * 0.05
+    )
 
-    best_val_loss = float("inf")
+    best_val_score = float("inf")
     n_train = train_obs.shape[0]
     train_start = time.monotonic()
     use_priv = isinstance(model, EntityTransformerNet) and model.use_privileged_critic
@@ -1133,12 +1140,14 @@ def main(argv: list[str] | None = None) -> None:
                 policy_loss, _, _ = compute_masked_kl_distill_loss(
                     logits, b_masks, b_targets
                 )
+                value_loss = F.huber_loss(values, b_returns, delta=0.5)
+                loss = policy_loss + 0.25 * value_loss
             else:
                 policy_loss, _ = compute_masked_bc_loss(
                     logits, b_masks, b_targets, args.label_smoothing
                 )
-            value_loss = F.mse_loss(values, b_returns)
-            loss = policy_loss + 0.5 * value_loss
+                value_loss = F.mse_loss(values, b_returns)
+                loss = policy_loss + 0.5 * value_loss
 
             optimizer.zero_grad()
             loss.backward()
@@ -1147,6 +1156,7 @@ def main(argv: list[str] | None = None) -> None:
 
             train_loss_sum += float(loss.item()) * idx.shape[0]
 
+        scheduler.step()
         train_loss = train_loss_sum / n_train
         val_metrics = _evaluate(
             model,
@@ -1162,8 +1172,9 @@ def main(argv: list[str] | None = None) -> None:
         )
         elapsed = time.monotonic() - train_start
         improved = ""
-        if args.epochs == 1 or val_metrics["val_loss"] < best_val_loss:
-            best_val_loss = val_metrics["val_loss"]
+        val_score = val_metrics["val_kl"] if is_distill else val_metrics["val_loss"]
+        if args.epochs == 1 or val_score < best_val_score:
+            best_val_score = val_score
             save_checkpoint(args.save_path, model)
             atomic_backup_checkpoint(args.save_path, args.backup_dir)
             improved = " [saved]"
