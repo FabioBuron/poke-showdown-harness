@@ -329,6 +329,58 @@ class TestParallelRollout(unittest.TestCase):
         self.assertIn("kl_ref=", logs)
         self.assertIn("ent_c=", logs)
 
+    def test_parallel_coordinator_passes_pbrs_mode_and_validates_nn_opponent(self) -> None:
+        from poke_harness.agents.nn_model import ActorCriticNet, save_checkpoint
+        from poke_harness.training.parallel_rollout import RolloutWorkerPlayer
+        from poke_env import AccountConfiguration, LocalhostServerConfiguration
+
+        model = ActorCriticNet(hidden_sizes=(32,))
+        trainer = PPOTrainer(
+            model,
+            PPOConfig(epochs=1, batch_size=4, pbrs_mode="team", value_norm=True),
+            device="cpu",
+        )
+        worker_player = RolloutWorkerPlayer(
+            model=model,
+            pbrs_mode="team",
+            battle_format="gen1randombattle",
+            server_configuration=LocalhostServerConfiguration,
+            account_configuration=AccountConfiguration("RWTest", None),
+            start_listening=False,
+        )
+        self.assertEqual(worker_player.pbrs_mode, "team")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with self.assertRaises(ValueError):
+                ParallelRolloutCoordinator(
+                    ports=[8401],
+                    trainer=trainer,
+                    total_episodes=2,
+                    rollout_steps=4,
+                    max_concurrent=1,
+                    opponent="nn:/nonexistent/opp.pt",
+                    save_path=Path(tmpdir) / "bad.pt",
+                    worker_target=_mock_spawn_worker,
+                )
+
+            opp_ckpt = Path(tmpdir) / "opp.pt"
+            save_checkpoint(opp_ckpt, ActorCriticNet(hidden_sizes=(32,)))
+            coord = ParallelRolloutCoordinator(
+                ports=[8401],
+                trainer=trainer,
+                total_episodes=2,
+                rollout_steps=4,
+                max_concurrent=1,
+                opponent=f"nn:{opp_ckpt}",
+                save_path=Path(tmpdir) / "ok.pt",
+                log_interval=2,
+                worker_target=_mock_spawn_worker,
+                seed=3,
+            )
+            with redirect_stdout(io.StringIO()):
+                summary = coord.run()
+            self.assertEqual(summary["episodes_finished"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

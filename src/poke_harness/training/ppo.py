@@ -43,6 +43,18 @@ def _status_weight(status: str | None) -> float:
     return _STATUS_WEIGHTS.get(status.strip().upper(), 0.0)
 
 
+def _opp_bench_status_weight(pokemon: object) -> float:
+    """Return Gen 1 status severity weight for an opponent bench Pokemon."""
+    status = getattr(pokemon, "status", None)
+    if status is not None:
+        return _status_weight(status)
+    if getattr(pokemon, "is_incapacitated", False):
+        return _STATUS_WEIGHTS["SLP"]
+    if getattr(pokemon, "is_paralyzed", False):
+        return _STATUS_WEIGHTS["PAR"]
+    return 0.0
+
+
 def compute_board_potential(state: BattleState) -> float:
     """Compute bounded Gen 1 board potential ``Phi(s)`` in ``[-0.35, 0.35]``."""
     my_active_alive = (
@@ -70,6 +82,44 @@ def compute_board_potential(state: BattleState) -> float:
     return float(max(-_POTENTIAL_CLIP, min(_POTENTIAL_CLIP, potential)))
 
 
+def compute_team_board_potential(state: BattleState) -> float:
+    """Compute bounded team-wide Gen 1 board potential ``Phi(s)`` in ``[-0.35, 0.35]``."""
+    my_active_alive = (
+        1 if (state.my_active is not None and state.my_active.hp_fraction > 0.0) else 0
+    )
+    my_remaining = my_active_alive + sum(1 for p in state.my_bench if not p.fainted)
+    alive_term = _ALIVE_WEIGHT * (my_remaining - state.opponent_remaining_pokemon)
+
+    my_hp_sum = (
+        float(state.my_active.hp_fraction) if state.my_active is not None else 0.0
+    ) + sum(float(p.hp_fraction) for p in state.my_bench if not p.fainted)
+    opp_known_hp = (
+        (
+            float(state.opponent_active.hp_fraction)
+            if state.opponent_active is not None
+            else 0.0
+        )
+        + sum(float(p.hp_fraction) for p in state.opponent_bench if not p.is_fainted)
+        + float(state.opp_unrevealed_count) * 1.0
+    )
+    hp_term = 0.035 * (my_hp_sum - opp_known_hp)
+
+    my_active_status = state.my_active.status if state.my_active is not None else None
+    opp_active_status = (
+        state.opponent_active.status if state.opponent_active is not None else None
+    )
+    my_status_pen = _status_weight(my_active_status) + 0.7 * sum(
+        _status_weight(p.status) for p in state.my_bench if not p.fainted
+    )
+    opp_status_pen = _status_weight(opp_active_status) + 0.7 * sum(
+        _opp_bench_status_weight(p) for p in state.opponent_bench if not p.is_fainted
+    )
+    status_term = opp_status_pen - my_status_pen
+
+    potential = alive_term + hp_term + status_term
+    return float(max(-_POTENTIAL_CLIP, min(_POTENTIAL_CLIP, potential)))
+
+
 def resolve_device(device: str) -> str:
     """Resolve ``'auto'``, ``'cpu'``, or ``'cuda'`` into a concrete PyTorch device string."""
     if device == "auto":
@@ -90,16 +140,25 @@ def compute_turn_reward(
     won: bool | None,
     shaping_weight: float = 1.0,
     shaping_scale: float = 1.0,
+    pbrs_mode: str = "basic",
 ) -> float:
     """Compute PBRS-shaped turn reward plus terminal win/loss signal."""
+    if pbrs_mode == "basic":
+        potential_fn = compute_board_potential
+    elif pbrs_mode == "team":
+        potential_fn = compute_team_board_potential
+    else:
+        raise ValueError(
+            f"Unsupported pbrs_mode={pbrs_mode!r}; expected 'basic' or 'team'."
+        )
     # Absorbing terminal potential Phi(s_T) = 0.0 (Ng, Harada & Russell 1999)
     # prevents double-counting the final KO with the terminal +-1.0 reward.
     if prev_state is not None:
-        curr_potential = 0.0 if battle_finished else compute_board_potential(curr_state)
+        curr_potential = 0.0 if battle_finished else potential_fn(curr_state)
         shaping = (
             shaping_weight
             * shaping_scale
-            * (curr_potential - compute_board_potential(prev_state))
+            * (curr_potential - potential_fn(prev_state))
         )
     else:
         shaping = 0.0
@@ -126,13 +185,19 @@ class PPOConfig:
     entropy_coef: float = 0.01
     max_grad_norm: float = 0.5
     shaping_weight: float = 1.0
+    pbrs_mode: str = "basic"
     value_loss_type: str = "mse"
     value_clip_eps: float = 0.0
+    value_norm: bool = False
     kl_ref_coef: float = 0.0
     target_kl: float = 0.0
     aux_loss_coef: float = 0.0
 
     def __post_init__(self) -> None:
+        if self.pbrs_mode not in ("basic", "team"):
+            raise ValueError(
+                f"Unsupported pbrs_mode={self.pbrs_mode!r}; expected 'basic' or 'team'."
+            )
         if self.value_loss_type not in ("mse", "huber"):
             raise ValueError(
                 f"Unsupported value_loss_type={self.value_loss_type!r}; "
@@ -384,6 +449,37 @@ class PPOTrainer:
             lr=self.config.lr,
             eps=1e-5,
         )
+        self._ret_mean: float = 0.0
+        self._ret_var: float = 1.0
+        self._ret_m2: float = 0.0
+        self._ret_count: int = 0
+
+    def _update_return_stats(self, returns: np.ndarray | torch.Tensor) -> float:
+        """Update Welford running return statistics and return clamped std >= 0.1."""
+        raw = returns.detach().cpu().numpy() if isinstance(returns, torch.Tensor) else returns
+        arr = np.asarray(raw, dtype=np.float64).ravel()
+        n = int(arr.size)
+        if n == 0:
+            return max(0.1, float(np.sqrt(max(self._ret_var, 0.0))))
+        batch_mean = float(np.mean(arr))
+        batch_var = float(np.var(arr))
+        batch_m2 = batch_var * n
+        if self._ret_count == 0:
+            self._ret_mean = batch_mean
+            self._ret_m2 = batch_m2
+            self._ret_count = n
+        else:
+            total = self._ret_count + n
+            delta = batch_mean - self._ret_mean
+            self._ret_mean = self._ret_mean + delta * (n / total)
+            self._ret_m2 = (
+                self._ret_m2
+                + batch_m2
+                + (delta * delta) * (self._ret_count * n / total)
+            )
+            self._ret_count = total
+        self._ret_var = self._ret_m2 / max(1, self._ret_count)
+        return max(0.1, float(np.sqrt(max(self._ret_var, 0.0))))
 
     def update(self, buffer: RolloutBuffer, last_value: float = 0.0) -> dict[str, float]:
         """Run PPO epochs over ``buffer`` and return mean loss/entropy metrics."""
@@ -404,6 +500,12 @@ class PPOTrainer:
                 gamma=self.config.gamma,
                 gae_lambda=self.config.gae_lambda,
             )
+
+        if self.config.value_norm:
+            assert buffer.returns is not None
+            value_scale = self._update_return_stats(buffer.returns)
+        else:
+            value_scale = 1.0
 
         self.model.train()
         policy_losses: list[float] = []
@@ -521,7 +623,9 @@ class PPOTrainer:
                     kl_ref_loss = zero
 
                 v_loss_unclipped = _elementwise_value_loss(
-                    values, returns, self.config.value_loss_type
+                    values / value_scale,
+                    returns / value_scale,
+                    self.config.value_loss_type,
                 )
                 if self.config.value_clip_eps > 0.0 and batch.old_values is not None:
                     old_values = batch.old_values.to(self.device)
@@ -531,7 +635,9 @@ class PPOTrainer:
                         self.config.value_clip_eps,
                     )
                     v_loss_clipped = _elementwise_value_loss(
-                        values_clipped, returns, self.config.value_loss_type
+                        values_clipped / value_scale,
+                        returns / value_scale,
+                        self.config.value_loss_type,
                     )
                     value_loss = torch.max(v_loss_unclipped, v_loss_clipped).mean()
                 else:

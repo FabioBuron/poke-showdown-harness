@@ -400,6 +400,7 @@ class PPOTrainingPlayer(Player):
                 won=None,
                 shaping_weight=shaping_weight,
                 shaping_scale=self.current_pbrs_scale,
+                pbrs_mode=self.trainer.config.pbrs_mode,
             )
             self._trajectories.setdefault(battle.battle_tag, []).append(
                 (
@@ -489,6 +490,7 @@ class PPOTrainingPlayer(Player):
                 won=battle.won,
                 shaping_weight=self.trainer.config.shaping_weight,
                 shaping_scale=self.current_pbrs_scale,
+                pbrs_mode=self.trainer.config.pbrs_mode,
             )
             traj.append(
                 (
@@ -723,7 +725,25 @@ def build_opponent(
             server_configuration=server_configuration,
             **kwargs,
         )
-    raise ValueError(f"Unsupported opponent '{name}'. Expected 'random' or 'heuristic'.")
+    if name.startswith("nn:"):
+        ckpt_path = name[len("nn:") :]
+        if not ckpt_path or not Path(ckpt_path).is_file():
+            raise ValueError(f"NN opponent checkpoint not found: {ckpt_path!r}")
+        opp_model = load_checkpoint(ckpt_path, device="cpu")
+        opp_model.eval()
+        for param in opp_model.parameters():
+            param.requires_grad_(False)
+        return SelfPlayPoolPlayer(
+            model=opp_model,
+            deterministic=True,
+            device="cpu",
+            battle_format=battle_format,
+            server_configuration=server_configuration,
+            **kwargs,
+        )
+    raise ValueError(
+        f"Unsupported opponent '{name}'. Expected 'random', 'heuristic', or 'nn:<checkpoint_path>'."
+    )
 
 
 def _resolve_ports(args: argparse.Namespace) -> list[int]:
@@ -771,8 +791,10 @@ def _build_trainer_for_args(args: argparse.Namespace) -> tuple[str, PolicyNet, P
         batch_size=args.batch_size,
         entropy_coef=args.entropy_coef,
         shaping_weight=args.shaping_weight,
+        pbrs_mode=args.pbrs_mode,
         value_loss_type=args.value_loss_type,
         value_clip_eps=args.value_clip_eps,
+        value_norm=args.value_norm,
         kl_ref_coef=args.kl_ref_coef,
         target_kl=args.target_kl,
         aux_loss_coef=args.aux_loss_coef,
@@ -1017,9 +1039,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--opponent",
         type=str,
-        choices=("random", "heuristic", "selfplay"),
         default="heuristic",
-        help="Opponent type ('random', 'heuristic', or 'selfplay', default: 'heuristic').",
+        help="Opponent type ('random', 'heuristic', 'selfplay', or 'nn:<checkpoint_path>', default: 'heuristic').",
     )
     parser.add_argument(
         "--arch",
@@ -1235,6 +1256,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Final PBRS shaping scale at total episodes (default: 1.0).",
     )
     parser.add_argument(
+        "--pbrs-mode",
+        type=str,
+        choices=("basic", "team"),
+        default="basic",
+        help="PBRS potential mode ('basic' or 'team', default: 'basic').",
+    )
+    parser.add_argument(
+        "--value-norm",
+        action="store_true",
+        default=False,
+        help="Enable running return-variance scaling for PPO value loss.",
+    )
+    parser.add_argument(
         "--privileged-critic",
         action="store_true",
         default=False,
@@ -1290,6 +1324,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional directory for atomic checkpoint backups on periodic/final saves.",
     )
     args = parser.parse_args(argv)
+    if args.opponent not in ("random", "heuristic", "selfplay"):
+        if not args.opponent.startswith("nn:"):
+            parser.error(
+                f"Unsupported --opponent {args.opponent!r}; expected 'random', 'heuristic', 'selfplay', or 'nn:<checkpoint_path>'."
+            )
+        opp_path = args.opponent[len("nn:") :]
+        if not opp_path or not Path(opp_path).is_file():
+            parser.error(
+                f"--opponent checkpoint path does not exist: {opp_path!r}"
+            )
     if args.episodes <= 0:
         parser.error("--episodes must be a positive integer.")
     if args.rollout_steps <= 0:

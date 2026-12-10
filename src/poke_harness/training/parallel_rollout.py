@@ -334,11 +334,13 @@ class RolloutWorkerPlayer(Player):
         model: PolicyNet,
         *,
         shaping_weight: float = 1.0,
+        pbrs_mode: str = "basic",
         **kwargs: Any,
     ) -> None:
         self.model = model
         self.model.eval()
         self.shaping_weight = float(shaping_weight)
+        self.pbrs_mode = str(pbrs_mode)
         self.current_pbrs_scale = 1.0
         self._current_opponent: Player | None = None
         self._pending: dict[
@@ -391,6 +393,7 @@ class RolloutWorkerPlayer(Player):
                 won=None,
                 shaping_weight=self.shaping_weight,
                 shaping_scale=self.current_pbrs_scale,
+                pbrs_mode=self.pbrs_mode,
             )
             self._trajectories.setdefault(battle.battle_tag, []).append(
                 (
@@ -459,6 +462,7 @@ class RolloutWorkerPlayer(Player):
                     won=battle.won,
                     shaping_weight=self.shaping_weight,
                     shaping_scale=self.current_pbrs_scale,
+                    pbrs_mode=self.pbrs_mode,
                 )
                 traj.append(
                     (
@@ -568,6 +572,7 @@ def showdown_rollout_worker(
         rollout_player = RolloutWorkerPlayer(
             model=model,
             shaping_weight=float(config["shaping_weight"]),
+            pbrs_mode=str(config.get("pbrs_mode", "basic")),
             battle_format=battle_format,
             server_configuration=server_config,
             account_configuration=tr_acc,
@@ -603,6 +608,25 @@ def showdown_rollout_worker(
             )
         elif opponent_mode == "heuristic":
             fixed_opponent = SimpleHeuristicsPlayer(
+                battle_format=battle_format,
+                server_configuration=server_config,
+                account_configuration=op1_acc,
+                max_concurrent_battles=max_concurrent,
+            )
+        elif opponent_mode.startswith("nn:"):
+            opp_ckpt_path = opponent_mode[len("nn:") :]
+            if not opp_ckpt_path or not Path(opp_ckpt_path).is_file():
+                raise ValueError(
+                    f"NN opponent checkpoint not found: {opp_ckpt_path!r}"
+                )
+            opp_model = load_checkpoint(opp_ckpt_path, device="cpu")
+            opp_model.eval()
+            for param in opp_model.parameters():
+                param.requires_grad_(False)
+            fixed_opponent = SelfPlayPoolPlayer(
+                model=opp_model,
+                deterministic=True,
+                device="cpu",
                 battle_format=battle_format,
                 server_configuration=server_config,
                 account_configuration=op1_acc,
@@ -753,6 +777,10 @@ class ParallelRolloutCoordinator:
         self.rollout_steps = int(rollout_steps)
         self.max_concurrent = int(max_concurrent)
         self.opponent = str(opponent)
+        if self.opponent.startswith("nn:"):
+            opp_ckpt = self.opponent[len("nn:") :]
+            if not opp_ckpt or not Path(opp_ckpt).is_file():
+                raise ValueError(f"NN opponent checkpoint not found: {opp_ckpt!r}")
         self.save_path = Path(save_path)
         self.save_every = int(save_every)
         self.backup_dir = backup_dir
@@ -1039,6 +1067,7 @@ class ParallelRolloutCoordinator:
                     "battle_format": self.battle_format,
                     "selfplay_deterministic": self.selfplay_deterministic,
                     "shaping_weight": self.trainer.config.shaping_weight,
+                    "pbrs_mode": self.trainer.config.pbrs_mode,
                 }
                 proc = ctx.Process(
                     target=self.worker_target,

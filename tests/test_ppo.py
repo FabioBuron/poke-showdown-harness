@@ -36,6 +36,7 @@ from poke_harness.core.state import (
     ActivePokemonState,
     BattleState,
     BenchPokemonState,
+    OpponentBenchPokemonState,
 )
 from poke_harness.training.ppo import (
     PPOConfig,
@@ -43,6 +44,7 @@ from poke_harness.training.ppo import (
     RolloutBatch,
     RolloutBuffer,
     compute_board_potential,
+    compute_team_board_potential,
     compute_turn_reward,
     resolve_device,
 )
@@ -1535,6 +1537,213 @@ class TrainPPOScriptTests(unittest.TestCase):
         self.assertTrue(model.use_swiglu)
         self.assertTrue(model.use_aux_heads)
         self.assertAlmostEqual(trainer.config.aux_loss_coef, 0.2)
+
+    def test_team_board_potential_hp_status_clipping_and_terminal(self) -> None:
+        base_state = BattleState(
+            turn=5,
+            my_active=ActivePokemonState(
+                species="starmie",
+                hp_fraction=0.8,
+                types=["water", "psychic"],
+                status=None,
+                boosts={},
+                base_speed=115,
+            ),
+            my_moves=[],
+            my_bench=[
+                BenchPokemonState(
+                    species="chansey",
+                    hp_fraction=0.5,
+                    types=["normal"],
+                    status=None,
+                    fainted=False,
+                    offensive_multiplier=1.0,
+                    defensive_multiplier=1.0,
+                    can_switch=True,
+                )
+            ],
+            opponent_active=ActivePokemonState(
+                species="tauros",
+                hp_fraction=0.8,
+                types=["normal"],
+                status=None,
+                boosts={},
+                base_speed=110,
+            ),
+            opponent_remaining_pokemon=2,
+            force_switch=False,
+            opp_unrevealed_count=0,
+            opponent_bench=[
+                OpponentBenchPokemonState(
+                    species="snorlax",
+                    hp_fraction=0.5,
+                    is_fainted=False,
+                )
+            ],
+        )
+        phi_base = compute_team_board_potential(base_state)
+        self.assertAlmostEqual(phi_base, 0.0, places=6)
+
+        # Higher own bench HP increases team potential (basic potential ignores bench HP)
+        higher_bench_hp = base_state.model_copy(
+            update={
+                "my_bench": [
+                    base_state.my_bench[0].model_copy(update={"hp_fraction": 1.0})
+                ]
+            }
+        )
+        self.assertGreater(compute_team_board_potential(higher_bench_hp), phi_base)
+        self.assertAlmostEqual(
+            compute_board_potential(higher_bench_hp),
+            compute_board_potential(base_state),
+            places=6,
+        )
+
+        # Status on opponent bench increases potential; status on own bench decreases it
+        opp_slept = base_state.model_copy(
+            update={
+                "opponent_bench": [
+                    base_state.opponent_bench[0].model_copy(update={"is_incapacitated": True})
+                ]
+            }
+        )
+        my_para = base_state.model_copy(
+            update={
+                "my_bench": [
+                    base_state.my_bench[0].model_copy(update={"status": "par"})
+                ]
+            }
+        )
+        self.assertGreater(compute_team_board_potential(opp_slept), phi_base)
+        self.assertLess(compute_team_board_potential(my_para), phi_base)
+
+        # Unrevealed opponent mons count as full 1.0 HP
+        with_unrevealed = base_state.model_copy(
+            update={"opponent_remaining_pokemon": 3, "opp_unrevealed_count": 1}
+        )
+        self.assertLess(compute_team_board_potential(with_unrevealed), phi_base)
+
+        # Bounded strictly in [-0.35, 0.35]
+        extreme_high = base_state.model_copy(
+            update={
+                "my_bench": [
+                    base_state.my_bench[0].model_copy(update={"hp_fraction": 1.0})
+                    for _ in range(5)
+                ],
+                "opponent_remaining_pokemon": 1,
+                "opponent_bench": [],
+            }
+        )
+        extreme_low = base_state.model_copy(
+            update={
+                "my_bench": [],
+                "opponent_remaining_pokemon": 6,
+                "opp_unrevealed_count": 5,
+            }
+        )
+        self.assertAlmostEqual(compute_team_board_potential(extreme_high), 0.35, places=6)
+        self.assertAlmostEqual(compute_team_board_potential(extreme_low), -0.35, places=6)
+
+        # Absorbing terminal potential Phi(s_T) = 0.0 holds for team mode
+        r_term = compute_turn_reward(
+            higher_bench_hp,
+            base_state,
+            battle_finished=True,
+            won=True,
+            shaping_weight=1.0,
+            shaping_scale=0.5,
+            pbrs_mode="team",
+        )
+        expected_phi = compute_team_board_potential(higher_bench_hp)
+        self.assertAlmostEqual(r_term, 1.0 + 0.5 * (0.0 - expected_phi), places=6)
+
+        with self.assertRaises(ValueError):
+            compute_turn_reward(base_state, base_state, False, None, pbrs_mode="bad")
+        with self.assertRaises(ValueError):
+            PPOConfig(pbrs_mode="bad")
+
+    def test_value_norm_variance_scaled_value_loss(self) -> None:
+        import copy
+
+        torch.manual_seed(77)
+        base_model = ActorCriticNet(hidden_sizes=(32,))
+        obs = np.random.rand(8, FEATURE_DIM).astype(np.float32)
+        mask = np.array([True, True] + [False] * 7, dtype=bool)
+
+        def _make_buf(reward_scale: float) -> RolloutBuffer:
+            b = RolloutBuffer()
+            for i in range(8):
+                r = reward_scale * (1.0 if i % 2 == 0 else -1.0)
+                b.add(obs[i], mask, 0, -0.7, r, 0.0, i == 7)
+            return b
+
+        t_raw = PPOTrainer(
+            copy.deepcopy(base_model),
+            PPOConfig(epochs=1, batch_size=8, lr=0.0, value_norm=False),
+        )
+        t_norm = PPOTrainer(
+            copy.deepcopy(base_model),
+            PPOConfig(epochs=1, batch_size=8, lr=0.0, value_norm=True),
+        )
+        met_raw = t_raw.update(_make_buf(10.0), last_value=0.0)
+        met_norm = t_norm.update(_make_buf(10.0), last_value=0.0)
+        self.assertEqual(t_norm._ret_count, 8)
+        self.assertGreater(t_norm._ret_var, 1.0)
+        self.assertLess(met_norm["value_loss"], met_raw["value_loss"])
+
+        # Constant returns -> std clamped >= 0.1, finite value_loss
+        b_const = RolloutBuffer()
+        for i in range(4):
+            b_const.add(obs[i], mask, 0, -0.7, 0.0, 0.0, i == 3)
+        t_const = PPOTrainer(
+            copy.deepcopy(base_model),
+            PPOConfig(epochs=1, batch_size=4, lr=0.0, value_norm=True),
+        )
+        met_const = t_const.update(b_const, last_value=0.0)
+        self.assertTrue(math.isfinite(met_const["value_loss"]))
+
+    def test_bundle3_cli_flags_and_nn_opponent(self) -> None:
+        from poke_env import AccountConfiguration, LocalhostServerConfiguration
+        from poke_harness.training.selfplay import SelfPlayPoolPlayer
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            opp_ckpt = Path(tmpdir) / "opp.pt"
+            save_checkpoint(opp_ckpt, ActorCriticNet(hidden_sizes=(32,)))
+
+            args = self.train_ppo.parse_args(
+                [
+                    "--opponent",
+                    f"nn:{opp_ckpt}",
+                    "--pbrs-mode",
+                    "team",
+                    "--value-norm",
+                    "--hidden-sizes",
+                    "32",
+                    "--device",
+                    "cpu",
+                ]
+            )
+            self.assertEqual(args.opponent, f"nn:{opp_ckpt}")
+            self.assertEqual(args.pbrs_mode, "team")
+            self.assertTrue(args.value_norm)
+
+            with redirect_stdout(io.StringIO()):
+                _, _, trainer = self.train_ppo._build_trainer_for_args(args)
+            self.assertEqual(trainer.config.pbrs_mode, "team")
+            self.assertTrue(trainer.config.value_norm)
+
+            opp_player = self.train_ppo.build_opponent(
+                f"nn:{opp_ckpt}",
+                battle_format="gen1randombattle",
+                server_configuration=LocalhostServerConfiguration,
+                account_configuration=AccountConfiguration("TestNNOpp", None),
+                start_listening=False,
+            )
+            self.assertIsInstance(opp_player, SelfPlayPoolPlayer)
+            self.assertTrue(opp_player.deterministic)
+
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.train_ppo.parse_args(["--opponent", "nn:/nonexistent/opp.pt"])
 
 
 if __name__ == "__main__":

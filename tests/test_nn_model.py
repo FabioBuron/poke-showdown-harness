@@ -1094,6 +1094,66 @@ class Bundle2TransformerAndEnsembleTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 EnsemblePolicyNet([m_v5_a], weights=[0.0])
 
+    def test_build_ensemble_script_cli_and_roundtrip(self) -> None:
+        import importlib.util
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+
+        script_path = Path(__file__).resolve().parents[1] / "scripts" / "build_ensemble.py"
+        spec = importlib.util.spec_from_file_location("build_ensemble", script_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        m1 = ActorCriticNet(hidden_sizes=(32,))
+        m2 = EntityTransformerNet(d_model=32, n_heads=4, n_layers=1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = Path(tmp) / "m1.pt"
+            p2 = Path(tmp) / "m2.pt"
+            out_path = Path(tmp) / "ens.pt"
+            save_checkpoint(p1, m1)
+            save_checkpoint(p2, m2)
+
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                mod.parse_args(["--models", str(p1), "--save-path", str(out_path)])
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                mod.parse_args(
+                    [
+                        "--models",
+                        str(p1),
+                        str(p2),
+                        "--weights",
+                        "1.0",
+                        "--save-path",
+                        str(out_path),
+                    ]
+                )
+
+            out_buf = io.StringIO()
+            with redirect_stdout(out_buf):
+                mod.main(
+                    [
+                        "--models",
+                        str(p1),
+                        str(p2),
+                        "--weights",
+                        "0.25",
+                        "0.75",
+                        "--save-path",
+                        str(out_path),
+                        "--benchmark-latency",
+                        "5",
+                    ]
+                )
+            loaded = load_checkpoint(out_path, device="cpu")
+            self.assertIsInstance(loaded, EnsemblePolicyNet)
+            assert isinstance(loaded, EnsemblePolicyNet)
+            self.assertEqual(len(loaded.models), 2)
+            self.assertAlmostEqual(float(loaded.weights[0].item()), 0.25, places=6)
+            self.assertAlmostEqual(float(loaded.weights[1].item()), 0.75, places=6)
+            self.assertIn("CPU latency", out_buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
