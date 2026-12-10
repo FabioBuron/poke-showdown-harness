@@ -1154,6 +1154,133 @@ class Bundle2TransformerAndEnsembleTests(unittest.TestCase):
             self.assertAlmostEqual(float(loaded.weights[1].item()), 0.75, places=6)
             self.assertIn("CPU latency", out_buf.getvalue())
 
+    def test_ensemble_select_probs_temperature_and_member_extraction(self) -> None:
+        import importlib.util
+
+        from poke_harness.core.features import encode_battle_state_for_dim
+        from poke_harness.core.state import (
+            ActivePokemonState,
+            BattleState,
+            BenchPokemonState,
+            MoveInfo,
+        )
+
+        m_a = EntityTransformerNet(
+            d_model=32,
+            n_heads=4,
+            n_layers=1,
+            use_privileged_critic=True,
+            use_attn_pool=True,
+            use_swiglu=True,
+        )
+        m_b = EntityTransformerNet(
+            d_model=32,
+            n_heads=4,
+            n_layers=1,
+            use_privileged_critic=True,
+            use_attn_pool=True,
+            use_swiglu=True,
+        )
+        ens = EnsemblePolicyNet([m_a, m_b], weights=[0.35, 0.65])
+        ens.eval()
+
+        state = BattleState(
+            turn=2,
+            my_active=ActivePokemonState(
+                species="tauros",
+                hp_fraction=0.8,
+                types=["normal"],
+                status=None,
+                boosts={},
+                base_speed=110,
+            ),
+            my_moves=[
+                MoveInfo(
+                    id="bodyslam",
+                    type="normal",
+                    category="physical",
+                    base_power=85,
+                    accuracy=100.0,
+                    type_multiplier=1.0,
+                    is_stab=True,
+                ),
+                MoveInfo(
+                    id="earthquake",
+                    type="ground",
+                    category="physical",
+                    base_power=100,
+                    accuracy=100.0,
+                    type_multiplier=1.0,
+                    is_stab=False,
+                ),
+            ],
+            my_bench=[
+                BenchPokemonState(
+                    species="chansey",
+                    hp_fraction=1.0,
+                    types=["normal"],
+                    status=None,
+                    fainted=False,
+                    offensive_multiplier=1.0,
+                    defensive_multiplier=1.0,
+                    can_switch=True,
+                )
+            ],
+            opponent_active=ActivePokemonState(
+                species="snorlax",
+                hp_fraction=0.9,
+                types=["normal"],
+                status=None,
+                boosts={},
+                base_speed=30,
+            ),
+            opponent_remaining_pokemon=5,
+            force_switch=False,
+        )
+        mask = [True, True, False, False, True, False, False, False, False]
+        mask_t = torch.tensor(mask, dtype=torch.bool).unsqueeze(0)
+        temp = 1.1
+        with torch.inference_mode():
+            probs = ens.select_probs_from_state(state, mask, temperature=temp)
+            obs_np = encode_battle_state_for_dim(state, FEATURE_DIM)
+            obs_t = torch.as_tensor(obs_np, dtype=torch.float32).unsqueeze(0)
+            la, _ = m_a(obs_t)
+            lb, _ = m_b(obs_t)
+            pa = torch.softmax(la.masked_fill(~mask_t, -1e9) / temp, dim=-1)
+            pb = torch.softmax(lb.masked_fill(~mask_t, -1e9) / temp, dim=-1)
+            expected = (0.35 * pa + 0.65 * pb).squeeze(0)
+
+        self.assertTrue(torch.allclose(probs, expected, atol=1e-6))
+        self.assertEqual(float(probs[2].item()), 0.0)
+        for bad_temp in (0.0, -0.5, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                ens.select_probs_from_state(state, mask, temperature=bad_temp)
+
+        script_path = (
+            Path(__file__).resolve().parents[1]
+            / "scripts"
+            / "extract_ensemble_member.py"
+        )
+        spec = importlib.util.spec_from_file_location("extract_ensemble_member", script_path)
+        assert spec is not None and spec.loader is not None
+        ext_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ext_mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ens_path = Path(tmp) / "ens.pt"
+            out_path = Path(tmp) / "member0.pt"
+            save_checkpoint(ens_path, ens)
+            info = ext_mod.extract_ensemble_member(ens_path, 0, out_path)
+            self.assertEqual(info["index"], 0)
+            self.assertEqual(info["max_abs_diff"], 0.0)
+            reloaded = load_checkpoint(out_path, device="cpu")
+            self.assertEqual(
+                sum(p.numel() for p in reloaded.parameters()),
+                sum(p.numel() for p in m_a.parameters()),
+            )
+            for k in m_a.state_dict():
+                self.assertTrue(torch.equal(m_a.state_dict()[k], reloaded.state_dict()[k]))
+
 
 if __name__ == "__main__":
     unittest.main()

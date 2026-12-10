@@ -796,8 +796,13 @@ class EnsemblePolicyNet(_ActorCriticBase):
         self,
         state: BattleState,
         action_mask: torch.Tensor | np.ndarray | Sequence[bool],
+        temperature: float = 1.0,
     ) -> torch.Tensor:
         """Compute weighted ensemble legal-action probabilities from a ``BattleState``."""
+        if temperature <= 0.0 or not math.isfinite(temperature):
+            raise ValueError(
+                f"temperature must be finite and > 0.0, got {temperature}"
+            )
         device = self.weights.device
         mask_t = torch.as_tensor(action_mask, dtype=torch.bool, device=device)
         squeeze = mask_t.ndim == 1
@@ -813,21 +818,33 @@ class EnsemblePolicyNet(_ActorCriticBase):
             device=device,
         )
         for idx, sub_model in enumerate(self.models):
-            fdim = int(sub_model.feature_dim)  # type: ignore[arg-type]
-            obs_t = encoded_cache.get(fdim)
-            if obs_t is None:
-                obs_np = encode_battle_state_for_dim(state, fdim)
-                obs_t = torch.as_tensor(obs_np, dtype=torch.float32, device=device).unsqueeze(0)
-                if mask_t.shape[0] > 1:
-                    obs_t = obs_t.expand(mask_t.shape[0], -1)
-                encoded_cache[fdim] = obs_t
-            logits, _ = sub_model(obs_t)
-            masked_logits = logits.masked_fill(~mask_t, -1e9)
-            probs_i = torch.where(
-                mask_t,
-                torch.softmax(masked_logits, dim=-1),
-                torch.zeros_like(masked_logits),
-            )
+            if isinstance(sub_model, EnsemblePolicyNet):
+                probs_i = sub_model.select_probs_from_state(
+                    state,
+                    mask_t,
+                    temperature=temperature,
+                ).to(device=device, dtype=torch.float32)
+            else:
+                fdim = int(sub_model.feature_dim)  # type: ignore[arg-type]
+                obs_t = encoded_cache.get(fdim)
+                if obs_t is None:
+                    obs_np = encode_battle_state_for_dim(state, fdim)
+                    obs_t = torch.as_tensor(obs_np, dtype=torch.float32, device=device).unsqueeze(0)
+                    if mask_t.shape[0] > 1:
+                        obs_t = obs_t.expand(mask_t.shape[0], -1)
+                    encoded_cache[fdim] = obs_t
+                logits, _ = sub_model(obs_t)
+                masked_logits = logits.masked_fill(~mask_t, -1e9)
+                scaled_logits = (
+                    masked_logits
+                    if temperature == 1.0
+                    else masked_logits / float(temperature)
+                )
+                probs_i = torch.where(
+                    mask_t,
+                    torch.softmax(scaled_logits, dim=-1),
+                    torch.zeros_like(masked_logits),
+                )
             weighted_probs = weighted_probs + self.weights[idx] * probs_i
 
         legal_sum = weighted_probs.sum(dim=-1, keepdim=True).clamp(min=1e-12)

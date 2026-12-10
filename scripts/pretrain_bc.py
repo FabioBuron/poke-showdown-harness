@@ -24,6 +24,7 @@ from poke_env.player import Player, SimpleHeuristicsPlayer
 from poke_env.player.battle_order import BattleOrder
 
 from poke_harness.agents.nn_model import (
+    EnsemblePolicyNet,
     EntityTransformerNet,
     PolicyNet,
     SlotActorCriticNet,
@@ -224,12 +225,19 @@ def compute_ensemble_teacher_probs(
     with torch.inference_mode():
         for teacher in teachers:
             teacher.eval()
-            t_obs = encode_battle_state_for_dim(state, teacher.feature_dim)
-            t_obs_t = torch.as_tensor(t_obs, dtype=torch.float32, device=dev).unsqueeze(0)
-            t_logits, _ = teacher(t_obs_t)
-            masked_logits = t_logits.masked_fill(~mask_t, -1e9)
-            probs_k = F.softmax(masked_logits / float(distill_temp), dim=-1)
-            probs_k = torch.where(mask_t, probs_k, torch.zeros_like(probs_k))
+            if isinstance(teacher, EnsemblePolicyNet):
+                probs_k = teacher.select_probs_from_state(
+                    state,
+                    mask_t,
+                    temperature=float(distill_temp),
+                ).to(device=dev, dtype=torch.float32)
+            else:
+                t_obs = encode_battle_state_for_dim(state, teacher.feature_dim)
+                t_obs_t = torch.as_tensor(t_obs, dtype=torch.float32, device=dev).unsqueeze(0)
+                t_logits, _ = teacher(t_obs_t)
+                masked_logits = t_logits.masked_fill(~mask_t, -1e9)
+                probs_k = F.softmax(masked_logits / float(distill_temp), dim=-1)
+                probs_k = torch.where(mask_t, probs_k, torch.zeros_like(probs_k))
             probs_list.append(probs_k)
 
         ensemble_probs = torch.stack(probs_list, dim=0).mean(dim=0)

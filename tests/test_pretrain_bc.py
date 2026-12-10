@@ -414,6 +414,209 @@ class PretrainBCTests(unittest.TestCase):
         self.assertEqual(payload["returns"].shape, (30,))
         self.assertEqual(mp.active_children(), [])
 
+    def test_compute_ensemble_teacher_probs_supports_ensemble_policy_net(self) -> None:
+        from poke_harness.agents.nn_model import (
+            EnsemblePolicyNet,
+            EntityTransformerNet,
+            SlotActorCriticNet,
+        )
+        from poke_harness.core.features import (
+            BENCH_FEAT_DIM_V2,
+            CONTEXT_DIM_V2,
+            MOVE_FEAT_DIM_V2,
+            encode_battle_state_for_dim,
+        )
+        from poke_harness.core.state import (
+            ActivePokemonState,
+            BattleState,
+            BenchPokemonState,
+            MoveInfo,
+            OpponentBenchPokemonState,
+        )
+
+        class _HugeIllegalLogitsModel(torch.nn.Module):
+            def __init__(self, feature_dim: int, legal_logits: list[float]) -> None:
+                super().__init__()
+                self.feature_dim = feature_dim
+                self.action_dim = ACTION_SPACE_SIZE
+                self._logits = torch.tensor(
+                    [
+                        legal_logits[0],
+                        legal_logits[1],
+                        1e6,
+                        -1e6,
+                        legal_logits[4],
+                        1e6,
+                        0.0,
+                        0.0,
+                        0.0,
+                    ],
+                    dtype=torch.float32,
+                )
+
+            def forward(
+                self,
+                x: torch.Tensor,
+                privileged_x: torch.Tensor | None = None,
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                del privileged_x
+                bs = 1 if x.ndim == 1 else x.shape[0]
+                logits = self._logits.unsqueeze(0).expand(bs, -1)
+                vals = torch.zeros((bs,), dtype=torch.float32)
+                if x.ndim == 1:
+                    return logits.squeeze(0), vals.squeeze(0)
+                return logits, vals
+
+        state = BattleState(
+            turn=4,
+            my_active=ActivePokemonState(
+                species="pikachu",
+                hp_fraction=0.75,
+                types=["electric"],
+                status=None,
+                boosts={},
+                base_speed=90,
+            ),
+            opponent_active=ActivePokemonState(
+                species="gyarados",
+                hp_fraction=0.5,
+                types=["water", "flying"],
+                status=None,
+                boosts={},
+                base_speed=81,
+            ),
+            my_moves=[
+                MoveInfo(
+                    id="thunderbolt",
+                    type="electric",
+                    category="special",
+                    base_power=95,
+                    accuracy=1.0,
+                    type_multiplier=4.0,
+                    is_stab=True,
+                ),
+                MoveInfo(
+                    id="thunderwave",
+                    type="electric",
+                    category="status",
+                    base_power=0,
+                    accuracy=1.0,
+                    type_multiplier=1.0,
+                    is_stab=False,
+                    inflicts_paralyze=True,
+                ),
+            ],
+            my_bench=[
+                BenchPokemonState(
+                    species="snorlax",
+                    hp_fraction=1.0,
+                    types=["normal"],
+                    status=None,
+                    fainted=False,
+                    offensive_multiplier=1.0,
+                    defensive_multiplier=1.0,
+                    can_switch=True,
+                ),
+            ],
+            opponent_remaining_pokemon=6,
+            opponent_bench=[
+                OpponentBenchPokemonState(
+                    species="alakazam",
+                    hp_fraction=0.8,
+                    is_fainted=False,
+                ),
+            ],
+            force_switch=False,
+        )
+        mask = np.array(
+            [True, True, False, False, True, False, False, False, False],
+            dtype=bool,
+        )
+        mask_t = torch.as_tensor(mask, dtype=torch.bool).unsqueeze(0)
+
+        m_a = _HugeIllegalLogitsModel(
+            FEATURE_DIM, [2.0, 0.5, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0]
+        )
+        m_b = _HugeIllegalLogitsModel(
+            FEATURE_DIM, [-0.5, 1.5, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0, 0.0]
+        )
+        ens_homo = EnsemblePolicyNet([m_a, m_b], weights=[0.7, 0.3])  # type: ignore[list-item]
+        distill_temp = 1.1
+
+        act_idx, probs_homo = self.pretrain_bc.compute_ensemble_teacher_probs(
+            [ens_homo],
+            state,
+            mask,
+            distill_temp=distill_temp,
+            device="cpu",
+        )
+        with torch.no_grad():
+            pa = F.softmax(
+                m_a(torch.zeros((1, FEATURE_DIM)))[0].masked_fill(~mask_t, -1e9)
+                / distill_temp,
+                dim=-1,
+            )
+            pb = F.softmax(
+                m_b(torch.zeros((1, FEATURE_DIM)))[0].masked_fill(~mask_t, -1e9)
+                / distill_temp,
+                dim=-1,
+            )
+            expected = (0.7 * pa + 0.3 * pb).squeeze(0).numpy()
+        self.assertTrue(mask[act_idx])
+        self.assertAlmostEqual(float(probs_homo.sum()), 1.0, places=6)
+        self.assertTrue(np.all(probs_homo[~mask] == 0.0))
+        self.assertTrue(np.allclose(probs_homo, expected, atol=1e-6))
+
+        t_156 = SlotActorCriticNet(
+            hidden_dim=16,
+            context_dim=CONTEXT_DIM_V2,
+            move_dim=MOVE_FEAT_DIM_V2,
+            bench_dim=BENCH_FEAT_DIM_V2,
+            opp_bench_slots=0,
+            opp_bench_dim=0,
+        )
+        t_351 = EntityTransformerNet(d_model=16, n_heads=2, n_layers=1)
+        ens_hetero = EnsemblePolicyNet([t_156, t_351], weights=[0.4, 0.6])
+        self.assertEqual(ens_hetero.feature_dim, -1)
+
+        act_h, probs_hetero = self.pretrain_bc.compute_ensemble_teacher_probs(
+            [ens_hetero],
+            state,
+            mask,
+            distill_temp=distill_temp,
+            device="cpu",
+        )
+        self.assertTrue(mask[act_h])
+        self.assertAlmostEqual(float(probs_hetero[mask].sum()), 1.0, places=5)
+        self.assertTrue(np.all(probs_hetero[~mask] == 0.0))
+
+        # Mixed teacher list: [EnsemblePolicyNet, single PolicyNet]
+        single_351 = EntityTransformerNet(d_model=16, n_heads=2, n_layers=1)
+        act_mix, probs_mix = self.pretrain_bc.compute_ensemble_teacher_probs(
+            [ens_hetero, single_351],
+            state,
+            mask,
+            distill_temp=distill_temp,
+            device="cpu",
+        )
+        with torch.inference_mode():
+            p_ens = ens_hetero.select_probs_from_state(
+                state, mask_t, temperature=distill_temp
+            ).squeeze(0)
+            s_obs = torch.as_tensor(
+                encode_battle_state_for_dim(state, single_351.feature_dim),
+                dtype=torch.float32,
+            ).unsqueeze(0)
+            s_logits, _ = single_351(s_obs)
+            p_single = F.softmax(
+                s_logits.masked_fill(~mask_t, -1e9) / distill_temp, dim=-1
+            ).squeeze(0)
+            expected_mix = (0.5 * (p_ens + p_single)).numpy()
+        self.assertTrue(mask[act_mix])
+        self.assertAlmostEqual(float(probs_mix[mask].sum()), 1.0, places=5)
+        self.assertTrue(np.all(probs_mix[~mask] == 0.0))
+        self.assertTrue(np.allclose(probs_mix, expected_mix, atol=1e-6))
+
 
 if __name__ == "__main__":
     unittest.main()
