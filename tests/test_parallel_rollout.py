@@ -381,6 +381,55 @@ class TestParallelRollout(unittest.TestCase):
                 summary = coord.run()
             self.assertEqual(summary["episodes_finished"], 2)
 
+    def test_milestone_backups_preserve_numbered_checkpoints(self) -> None:
+        from poke_harness.agents.nn_model import (
+            ActorCriticNet,
+            atomic_backup_checkpoint,
+            save_checkpoint,
+        )
+
+        model = ActorCriticNet(hidden_sizes=(32,))
+        trainer = PPOTrainer(
+            model,
+            PPOConfig(epochs=1, batch_size=4),
+            device="cpu",
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            src_ckpt = tmp_path / "source.pt"
+            backup_dir = tmp_path / "backups"
+            save_checkpoint(src_ckpt, model)
+
+            custom_dst = atomic_backup_checkpoint(
+                src_ckpt, backup_dir, dest_name="custom_name.pt"
+            )
+            self.assertIsNotNone(custom_dst)
+            self.assertTrue((backup_dir / "custom_name.pt").is_file())
+
+            coord = ParallelRolloutCoordinator(
+                ports=[8501],
+                trainer=trainer,
+                total_episodes=4,
+                rollout_steps=6,
+                max_concurrent=2,
+                opponent="selfplay",
+                save_path=tmp_path / "model.pt",
+                save_every=2,
+                backup_dir=str(backup_dir),
+                selfplay_chunk=2,
+                snapshot_every=2,
+                log_interval=2,
+                worker_target=_mock_spawn_worker,
+                seed=5,
+            )
+            with redirect_stdout(io.StringIO()):
+                summary = coord.run()
+
+            self.assertEqual(summary["episodes_finished"], 4)
+            self.assertTrue((backup_dir / "model.pt").is_file())
+            self.assertTrue((backup_dir / "model_ep2.pt").is_file())
+            self.assertTrue((backup_dir / "model_ep4.pt").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

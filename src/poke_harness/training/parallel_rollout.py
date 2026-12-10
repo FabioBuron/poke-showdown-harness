@@ -1201,6 +1201,16 @@ class ParallelRolloutCoordinator:
                 if self.save_every > 0 and self.episodes_finished >= next_save_ep:
                     save_checkpoint(self.save_path, self.trainer.model)
                     atomic_backup_checkpoint(self.save_path, self.backup_dir)
+                    if self.backup_dir is not None:
+                        milestone_name = (
+                            f"{self.save_path.stem}_ep{self.episodes_finished}"
+                            f"{self.save_path.suffix}"
+                        )
+                        atomic_backup_checkpoint(
+                            self.save_path,
+                            self.backup_dir,
+                            dest_name=milestone_name,
+                        )
                     saved_milestone = True
                     while next_save_ep <= self.episodes_finished:
                         next_save_ep += self.save_every

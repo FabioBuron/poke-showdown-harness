@@ -1133,6 +1133,7 @@ def load_checkpoint(
 def atomic_backup_checkpoint(
     src_path: str | Path,
     backup_dir: str | Path | None,
+    dest_name: str | None = None,
 ) -> Path | None:
     """Atomically copy ``src_path`` into ``backup_dir`` via a temp file + os.replace."""
     if backup_dir is None:
@@ -1140,8 +1141,9 @@ def atomic_backup_checkpoint(
     src = Path(src_path)
     dst_dir = Path(backup_dir)
     dst_dir.mkdir(parents=True, exist_ok=True)
-    dst = dst_dir / src.name
-    tmp = dst_dir / f".{src.name}.{uuid.uuid4().hex[:8]}.tmp"
+    target_name = dest_name if dest_name is not None else src.name
+    dst = dst_dir / target_name
+    tmp = dst_dir / f".{target_name}.{uuid.uuid4().hex[:8]}.tmp"
     try:
         shutil.copy2(src, tmp)
         os.replace(tmp, dst)
