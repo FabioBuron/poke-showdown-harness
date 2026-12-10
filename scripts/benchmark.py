@@ -214,6 +214,15 @@ async def run_benchmark(
             if callable(close_fn):
                 close_fn()
 
+        if isinstance(agent, LLMHarnessPlayer) and agent.total_llm_turns > 0:
+            stats = agent.get_usage_stats()
+            print(
+                f"LLM Cache Summary [{agent_name}]: "
+                f"cached_tokens={stats['total_cached_tokens']}/{stats['total_input_tokens']} "
+                f"({stats['cache_hit_ratio'] * 100:.1f}% hit ratio across "
+                f"{stats['cache_hit_turns']}/{stats['total_llm_turns']} cached turns)"
+            )
+
         return store.get_leaderboard(opponent_name=opponent_label)
 
 

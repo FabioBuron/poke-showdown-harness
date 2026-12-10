@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Set as AbstractSet
+from collections.abc import Iterable, Set as AbstractSet
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -77,6 +77,25 @@ def _get_gen1_move(move_id: str) -> Move | None:
 def get_species_move_pool(species: str) -> frozenset[str]:
     """Return the deduplicated official Gen 1 Random Battles move pool for ``species``."""
     return _SPECIES_MOVE_POOLS.get(normalize_id(species), frozenset())
+
+
+def get_randbats_move_tooltip(
+    species: str,
+    revealed_moves: Iterable[str],
+) -> dict[str, Any]:
+    """Build the public `/randbats` move-pool tooltip for an opponent Pokémon."""
+    revealed_clean = sorted({norm for m in revealed_moves if m and (norm := normalize_id(str(m)))})
+    slots_remaining = max(0, 4 - len(revealed_clean))
+    full_pool = get_species_move_pool(species)
+    if slots_remaining == 0 or not full_pool:
+        possible_unrevealed_moves: list[str] = []
+    else:
+        possible_unrevealed_moves = sorted(full_pool - set(revealed_clean))
+    return {
+        "revealed_moves": revealed_clean,
+        "possible_unrevealed_moves": possible_unrevealed_moves,
+        "slots_remaining": slots_remaining,
+    }
 
 
 def hypergeometric_at_least_one(

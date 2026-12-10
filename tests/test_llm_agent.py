@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import unittest
 from types import SimpleNamespace
@@ -18,13 +19,20 @@ from pydantic_ai.messages import (
     ToolReturnPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.usage import RunUsage
 
 from poke_harness.agents.llm_agent import (
+    CACHE_FRIENDLY_SYSTEM_PROMPT,
+    COMPACT_SYSTEM_PROMPT,
     LLM_EXCLUDED_MOVE_FIELDS,
     LLMHarnessPlayer,
+    _extract_cached_tokens,
+    estimate_token_count,
+    get_system_prompt,
     serialize_state_for_llm,
 )
 from poke_harness.core.actions import get_legal_action_ids
+from poke_harness.core.gen1_randbats import get_species_move_pool
 from poke_harness.core.state import extract_battle_state
 from poke_harness.core.storage import MetricsStore
 
@@ -444,3 +452,214 @@ class TestLLMHarnessPlayer(unittest.TestCase):
         self.assertFalse(used_fallback)
         self.assertEqual(input_tokens, 0)
         self.assertEqual(output_tokens, 0)
+
+    def test_cache_friendly_system_prompt_size_and_byte_identity_across_turns_and_battles(self) -> None:
+        captured_instructions: list[str] = []
+
+        def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            captured_instructions.append(info.instructions or "")
+            return _tool_response(info, "move:thunderbolt", "Static prefix check.")
+
+        self.assertGreater(estimate_token_count(CACHE_FRIENDLY_SYSTEM_PROMPT), 1050)
+        self.assertGreaterEqual(estimate_token_count(CACHE_FRIENDLY_SYSTEM_PROMPT), 1100)
+        self.assertGreater(len(CACHE_FRIENDLY_SYSTEM_PROMPT) // 4, 1050)
+        self.assertEqual(get_system_prompt(True), CACHE_FRIENDLY_SYSTEM_PROMPT)
+        self.assertEqual(get_system_prompt(False), COMPACT_SYSTEM_PROMPT)
+
+        player = LLMHarnessPlayer(
+            agent_name="llm-cache-test",
+            metrics_store=self.store,
+            model_name=FunctionModel(fn),
+            cache_friendly=True,
+            start_listening=False,
+        )
+        self.addCleanup(player.close)
+
+        # Battle 1, Turn 1
+        battle_1_t1 = _make_battle(battle_tag="battle-gen1randombattle-cache-1", turn=1)
+        player.choose_move(battle_1_t1)
+
+        # Battle 1, Turn 4 (different HP, different species, revealed opponent move)
+        battle_1_t4 = _make_battle(battle_tag="battle-gen1randombattle-cache-1", turn=4)
+        battle_1_t4.active_pokemon.set_hp("35/100")
+        battle_1_t4.opponent_active_pokemon = _make_pokemon(
+            "alakazam", move_ids=["psychic"], hp="65/100", active=True
+        )
+        battle_1_t4.opponent_team = {"p2: Alakazam": battle_1_t4.opponent_active_pokemon}
+        player.choose_move(battle_1_t4)
+
+        # Battle 2, Turn 2 (completely distinct battle tag & opponent)
+        battle_2_t2 = _make_battle(battle_tag="battle-gen1randombattle-cache-2", turn=2)
+        battle_2_t2.opponent_active_pokemon = _make_pokemon(
+            "tauros", move_ids=["bodyslam", "earthquake"], hp="90/100", active=True
+        )
+        battle_2_t2.opponent_team = {"p2: Tauros": battle_2_t2.opponent_active_pokemon}
+        player.choose_move(battle_2_t2)
+
+        self.assertEqual(len(captured_instructions), 3)
+        self.assertEqual(len(set(captured_instructions)), 1)
+        prefix = captured_instructions[0]
+        self.assertEqual(prefix, CACHE_FRIENDLY_SYSTEM_PROMPT)
+        self.assertEqual(player.system_prompt, CACHE_FRIENDLY_SYSTEM_PROMPT)
+
+        # Zero dynamic battle/turn leaks in the cached static prefix.
+        for dynamic_leak in ("gyarados", "alakazam", "tauros", "pikachu", "cache-1", "cache-2"):
+            self.assertNotIn(dynamic_leak, prefix.lower())
+        for rule_keyword in (
+            "Sleep Clause",
+            "Freeze Clause",
+            "BaseSpeed / 512",
+            "0.25x",
+            "Hyper Beam",
+            "Ghost -> Psychic",
+            "Blizzard",
+        ):
+            self.assertIn(rule_keyword, prefix)
+
+        compact_player = LLMHarnessPlayer(
+            agent_name="llm-compact-test",
+            metrics_store=self.store,
+            model_name=FunctionModel(fn),
+            cache_friendly=False,
+            start_listening=False,
+        )
+        self.addCleanup(compact_player.close)
+        self.assertEqual(compact_player.system_prompt, COMPACT_SYSTEM_PROMPT)
+
+    def test_randbats_pool_injected_without_hidden_move_leakage(self) -> None:
+        captured_prompts: list[str] = []
+
+        def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            for msg in messages:
+                if isinstance(msg, ModelRequest):
+                    for part in msg.parts:
+                        if hasattr(part, "content") and isinstance(part.content, str):
+                            captured_prompts.append(part.content)
+            return _tool_response(info, "move:thunderbolt", "Respect unrevealed moves.")
+
+        battle = _make_battle(battle_tag="battle-randbats-pool", turn=3)
+        opp_active = _make_pokemon(
+            "gyarados", move_ids=["blizzard"], hp="70/100", active=True
+        )
+        opp_bench_snorlax = _make_pokemon(
+            "snorlax", move_ids=["amnesia", "bodyslam"], hp="100/100"
+        )
+        opp_bench_tauros = _make_pokemon(
+            "tauros",
+            move_ids=["blizzard", "bodyslam", "earthquake", "hyperbeam"],
+            hp="55/100",
+        )
+        battle.opponent_active_pokemon = opp_active
+        battle.opponent_team = {
+            "p2: Gyarados": opp_active,
+            "p2: Snorlax": opp_bench_snorlax,
+            "p2: Tauros": opp_bench_tauros,
+        }
+
+        # Attach hypothetical hidden opp_battle that MUST be ignored (Strict Fair Play).
+        hidden_moves_a = ["thunderbolt", "bodyslam", "surf"]
+        battle.opp_battle = SimpleNamespace(
+            active_pokemon=_make_pokemon("gyarados", move_ids=hidden_moves_a, active=True)
+        )
+        serialized_a = serialize_state_for_llm(extract_battle_state(battle))
+
+        # Changing hidden opp_battle to completely different moves must produce identical prompt JSON.
+        battle.opp_battle = SimpleNamespace(
+            active_pokemon=_make_pokemon(
+                "gyarados", move_ids=["hydropump", "hyperbeam", "splash"], active=True
+            )
+        )
+        serialized_b = serialize_state_for_llm(extract_battle_state(battle))
+        self.assertEqual(serialized_a, serialized_b)
+        self.assertNotIn("splash", serialized_a)
+
+        player = LLMHarnessPlayer(
+            agent_name="llm-randbats-test",
+            metrics_store=self.store,
+            model_name=FunctionModel(fn),
+            start_listening=False,
+        )
+        self.addCleanup(player.close)
+        player.choose_move(battle)
+        self.assertTrue(captured_prompts)
+
+        state_json_str = captured_prompts[0].split("BattleState:\n", 1)[1].split("\n\nlegal_action_ids:", 1)[0]
+        payload = json.loads(state_json_str)
+
+        self.assertNotIn("revealed_moves", payload["my_active"])
+        self.assertNotIn("possible_unrevealed_moves", payload["my_active"])
+
+        opp_act_payload = payload["opponent_active"]
+        self.assertEqual(opp_act_payload["revealed_moves"], ["blizzard"])
+        self.assertEqual(opp_act_payload["slots_remaining"], 3)
+        self.assertEqual(
+            set(opp_act_payload["possible_unrevealed_moves"]),
+            set(get_species_move_pool("gyarados")) - {"blizzard"},
+        )
+
+        bench_by_species = {entry["species"]: entry for entry in payload["opponent_bench"]}
+        snorlax_entry = bench_by_species["snorlax"]
+        self.assertEqual(snorlax_entry["revealed_moves"], ["amnesia", "bodyslam"])
+        self.assertEqual(snorlax_entry["slots_remaining"], 2)
+        self.assertEqual(
+            set(snorlax_entry["possible_unrevealed_moves"]),
+            set(get_species_move_pool("snorlax")) - {"amnesia", "bodyslam"},
+        )
+
+        tauros_entry = bench_by_species["tauros"]
+        self.assertEqual(tauros_entry["slots_remaining"], 0)
+        self.assertEqual(tauros_entry["possible_unrevealed_moves"], [])
+
+    def test_cached_tokens_extraction_and_usage_stats_tracking(self) -> None:
+        self.assertEqual(_extract_cached_tokens(None), 0)
+        self.assertEqual(_extract_cached_tokens(RunUsage(input_tokens=2000, cache_read_tokens=1500)), 1500)
+        self.assertEqual(
+            _extract_cached_tokens(SimpleNamespace(cache_read_input_tokens=1234)),
+            1234,
+        )
+        self.assertEqual(
+            _extract_cached_tokens(SimpleNamespace(details={"prompt_cache_hit_tokens": 900})),
+            900,
+        )
+        self.assertEqual(
+            _extract_cached_tokens(SimpleNamespace(prompt_tokens_details={"cached_tokens": 777})),
+            777,
+        )
+
+        def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            return _tool_response(info, "move:thunderbolt", "Cached run.")
+
+        player = LLMHarnessPlayer(
+            agent_name="llm-usage-test",
+            metrics_store=self.store,
+            model_name=FunctionModel(fn),
+            start_listening=False,
+        )
+        self.addCleanup(player.close)
+
+        fake_result = SimpleNamespace(
+            output=SimpleNamespace(action_id="move:thunderbolt", reasoning="Fast KO."),
+            usage=RunUsage(
+                input_tokens=2000,
+                output_tokens=25,
+                cache_read_tokens=1600,
+                requests=1,
+            ),
+        )
+        battle = _make_battle(battle_tag="battle-cached-usage", turn=1)
+        with patch.object(player, "_run_agent_sync", return_value=fake_result):
+            decision = player.select_action(
+                extract_battle_state(battle),
+                get_legal_action_ids(battle),
+                [True, True],
+            )
+
+        self.assertEqual(decision.cached_tokens, 1600)
+        stats = player.get_usage_stats()
+        self.assertEqual(stats["total_llm_turns"], 1)
+        self.assertEqual(stats["cache_hit_turns"], 1)
+        self.assertEqual(stats["total_input_tokens"], 2000)
+        self.assertEqual(stats["total_output_tokens"], 25)
+        self.assertEqual(stats["total_cached_tokens"], 1600)
+        self.assertAlmostEqual(stats["cache_hit_ratio"], 0.8)
+        self.assertTrue(stats["cache_friendly"])

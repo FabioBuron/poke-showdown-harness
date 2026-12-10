@@ -108,6 +108,7 @@ class ActivePokemonState(BaseModel):
     prob_setup: float = 0.0
     prob_freeze_ice: float = 0.0
     expected_unrevealed_max_dmg: float = 0.0
+    revealed_moves: list[str] = Field(default_factory=list)
 
 
 class BenchPokemonState(BaseModel):
@@ -145,6 +146,7 @@ class OpponentBenchPokemonState(BaseModel):
     prob_recovery: float = 0.0
     prob_setup: float = 0.0
     prob_freeze_ice: float = 0.0
+    revealed_moves: list[str] = Field(default_factory=list)
 
 
 class HistoryTurnState(BaseModel):
@@ -1105,6 +1107,9 @@ def extract_battle_state(
 
     opp_moves = list((getattr(opponent_active, "moves", None) or {}).values())
     opp_revealed_ids = {m.id for m in opp_moves if getattr(m, "id", None)}
+    opp_revealed_moves = sorted(
+        {norm for m_id in opp_revealed_ids if (norm := normalize_id(m_id))}
+    )
     opp_beliefs = compute_belief_features(
         opponent_active.species,
         opp_revealed_ids,
@@ -1113,7 +1118,9 @@ def extract_battle_state(
         my_has_reflect=my_active_state.has_reflect,
         my_has_light_screen=my_active_state.has_light_screen,
     )
-    opp_active_state = opp_active_state.model_copy(update=opp_beliefs)
+    opp_active_state = opp_active_state.model_copy(
+        update={**opp_beliefs, "revealed_moves": opp_revealed_moves}
+    )
 
     opponent_has_sleep = any(
         (not p.fainted) and (p.status == Status.SLP)
@@ -1262,6 +1269,9 @@ def extract_battle_state(
         defensive_vs_my_active = max(def_candidates, default=1.0)
 
         opp_mon_revealed = {m.id for m in opp_mon_all_moves if getattr(m, "id", None)}
+        opp_mon_revealed_moves = sorted(
+            {norm for m_id in opp_mon_revealed if (norm := normalize_id(m_id))}
+        )
         opp_mon_beliefs = compute_bench_threat_beliefs(opp_mon.species, opp_mon_revealed)
 
         opp_base_stats = opp_mon.base_stats or {}
@@ -1277,6 +1287,7 @@ def extract_battle_state(
                 base_hp=int(opp_base_stats.get("hp", 80)),
                 offensive_vs_my_active=offensive_vs_my_active,
                 defensive_vs_my_active=defensive_vs_my_active,
+                revealed_moves=opp_mon_revealed_moves,
                 **opp_mon_beliefs,
             )
         )
