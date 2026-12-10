@@ -31,3 +31,4 @@ Candidate must outperform current champion `models/nn_trans_medium_v2.pt` (1740.
 | ID | Hypothesis | Concrete Change | Est. CU | Throughput (min/1k eps) | vs `medium_v2` | vs `heuristic` | Decision |
 | --- | --- | --- | ---: | ---: | ---: | ---: | --- |
 | SPEED-01 | Multi-shard Showdown (8 ports) + `_clip01` Python clamping + `inference_mode()` + `lru_cache` beliefs + `max_concurrent=12` saturates 12 vCPUs with near-zero CUDA overhead | `parallel_rollout.py` + Bundle 1 + 8 shards (`8001–8008`) `c12` | 0.96 | 1.21 (`6.12×`) | n/a | n/a | KEEP |
+| EXP-01 | v4 324-dim + 19-token Transformer (`d=128, L=2`) + 3-teacher KL distill + Bundle 1 PPO stability (`kl_ref`, Huber/clip, `gamma=0.995`) beats v3 | 2.5k distill (78% vs heur, Epoch 4) + 20k PFSP PPO (`rollout=8192`, `76` upd) | 1.81 | 1.14 (`6.49×`) | 50.0% (75/150); 58.7% vs tiny (88/150) | 77.0% (77/100) | BASELINE (v4 ref; upgrade to v5+d192+4096) |
