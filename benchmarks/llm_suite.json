@@ -1,0 +1,99 @@
+{
+  "schema_version": "gen1-bench-2.0",
+  "battle_format": "gen1randombattle",
+  "default_games_per_tier": 50,
+  "promote_threshold": 0.5,
+  "models": [
+    {
+      "id": "nim-nemotron-3.5-super-120b",
+      "provider": "nvidia",
+      "model": "nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b",
+      "rpm": 32,
+      "max_tokens": 384,
+      "thinking": "disabled",
+      "prompted_output": false,
+      "tier": "auto",
+      "games_per_tier": 50,
+      "enabled": true,
+      "notes": "NVIDIA Nemotron 3.5 Super 120B (A12B MoE); already has 50 historical v2 games in DuckDB."
+    },
+    {
+      "id": "zai-glm-4.5-flash",
+      "provider": "zai",
+      "model": "zai:glm-4.5-flash",
+      "rpm": 18,
+      "max_tokens": 384,
+      "thinking": "disabled",
+      "prompted_output": false,
+      "tier": "auto",
+      "games_per_tier": 50,
+      "enabled": true,
+      "notes": "Z.ai GLM-4.5-Flash with explicit prefix caching; already has 50 historical v2 games in DuckDB."
+    },
+    {
+      "id": "nim-nemotron-3-ultra-550b",
+      "provider": "nvidia",
+      "model": "nvidia:nvidia/nemotron-3-ultra-550b-a55b",
+      "rpm": 32,
+      "max_tokens": 384,
+      "thinking": "disabled",
+      "prompted_output": false,
+      "tier": "auto",
+      "games_per_tier": 50,
+      "enabled": true,
+      "notes": "NVIDIA Nemotron 3 Ultra 550B (A55B MoE) flagship."
+    },
+    {
+      "id": "nim-minimax-m3.1-flash",
+      "provider": "nvidia",
+      "model": "nvidia:minimaxai/minimax-m3.1-flash",
+      "rpm": 32,
+      "max_tokens": 768,
+      "thinking": "enabled",
+      "prompted_output": false,
+      "tier": "auto",
+      "games_per_tier": 50,
+      "enabled": true,
+      "notes": "MiniMax M3.1 Flash reasoning/thinking model capped at 768 tokens."
+    },
+    {
+      "id": "nim-laguna-xs-2.1",
+      "provider": "nvidia",
+      "model": "nvidia:poolside/laguna-xs-2.1",
+      "rpm": 32,
+      "max_tokens": 384,
+      "thinking": "none",
+      "prompted_output": true,
+      "tier": "auto",
+      "games_per_tier": 50,
+      "enabled": true,
+      "notes": "Poolside Laguna XS 2.1 fast generalist (PromptedOutput JSON mode)."
+    },
+    {
+      "id": "nim-nemotron-3.5-lightning-30b",
+      "provider": "nvidia",
+      "model": "nvidia:nvidia/nemotron-3.5-lightning-30b-a3b",
+      "rpm": 32,
+      "max_tokens": 384,
+      "thinking": "disabled",
+      "prompted_output": false,
+      "tier": "auto",
+      "games_per_tier": 50,
+      "enabled": true,
+      "notes": "NVIDIA Nemotron 3.5 Lightning 30B-A3B high-speed MoE with prefix cache support."
+    },
+    {
+      "id": "frontier-template-claude-sonnet",
+      "provider": "anthropic",
+      "model": "anthropic:claude-sonnet-4-5",
+      "rpm": 20,
+      "max_tokens": 768,
+      "thinking": "disabled",
+      "prompted_output": false,
+      "tier": "both",
+      "games_per_tier": 50,
+      "enabled": false,
+      "notes": "Template disabled by default for frontier models; enable or run with --only frontier-template-claude-sonnet."
+    }
+  ]
+}

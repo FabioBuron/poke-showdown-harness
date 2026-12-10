@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
-from poke_env.battle import Move, Pokemon
+from poke_env.battle import Move, Pokemon, Status
 from poke_env.player.battle_order import BattleOrder
 from pydantic_ai.exceptions import ModelHTTPError, ModelRateLimitError
 from pydantic_ai.messages import (
@@ -28,9 +28,11 @@ from pydantic_ai.usage import RunUsage
 from poke_harness.agents.llm_agent import (
     CACHE_FRIENDLY_SYSTEM_PROMPT,
     COMPACT_SYSTEM_PROMPT,
+    HARNESS_VERSION,
     LLM_EXCLUDED_MOVE_FIELDS,
     AsyncRateLimiter,
     LLMHarnessPlayer,
+    TurnDecision,
     _extract_cached_tokens,
     _sanitize_error,
     estimate_token_count,
@@ -39,7 +41,7 @@ from poke_harness.agents.llm_agent import (
 )
 from poke_harness.core.actions import get_legal_action_ids
 from poke_harness.core.gen1_randbats import get_species_move_pool
-from poke_harness.core.state import extract_battle_state
+from poke_harness.core.state import BattleHistoryTracker, extract_battle_state
 from poke_harness.core.storage import MetricsStore
 
 
@@ -1006,3 +1008,198 @@ class TestLLMHarnessPlayer(unittest.TestCase):
             self.assertNotIn("zai-secret-value", sanitized)
             self.assertNotIn("csk-secret-value", sanitized)
             self.assertIn("***", sanitized)
+
+    def test_fair_play_parity_upgrades_schema_calculator_history_beliefs_and_bench(self) -> None:
+        self.assertEqual(HARNESS_VERSION, "gen1-bench-2.0")
+        self.assertGreaterEqual(estimate_token_count(CACHE_FRIENDLY_SYSTEM_PROMPT), 2048)
+
+        # 1. TurnDecision schema places `reasoning` strictly BEFORE `action_id`.
+        field_order = list(TurnDecision.model_fields.keys())
+        self.assertEqual(field_order, ["reasoning", "action_id"])
+        schema_prop_order = list(TurnDecision.model_json_schema()["properties"].keys())
+        self.assertEqual(schema_prop_order, ["reasoning", "action_id"])
+
+        # 2. Multi-turn battle with BattleHistoryTracker checking calculator, clauses, Bayesian threats & bench matchups.
+        tracker = BattleHistoryTracker()
+        tag = "battle-parity-check"
+
+        pikachu = _make_pokemon(
+            "pikachu",
+            move_ids=["thunderbolt", "slash", "thunderwave"],
+            hp="100/100",
+            active=True,
+        )
+        pikachu._level = 80
+        starmie_bench = _make_pokemon(
+            "starmie",
+            move_ids=["surf", "psychic"],
+            hp="100/100",
+        )
+        starmie_bench._level = 74
+
+        opp_gyarados = _make_pokemon(
+            "gyarados",
+            move_ids=["hyperbeam"],
+            hp="100/100",
+            active=True,
+        )
+        opp_gyarados._level = 74
+        opp_snorlax = _make_pokemon("snorlax", move_ids=["bodyslam"], hp="100/100")
+        opp_snorlax._status = Status.SLP
+        opp_lapras = _make_pokemon("lapras", move_ids=["blizzard"], hp="100/100")
+        opp_lapras._status = Status.FRZ
+
+        battle_t1 = SimpleNamespace(
+            battle_tag=tag,
+            turn=1,
+            active_pokemon=pikachu,
+            opponent_active_pokemon=opp_gyarados,
+            available_moves=[
+                pikachu._moves["thunderbolt"],
+                pikachu._moves["slash"],
+                pikachu._moves["thunderwave"],
+            ],
+            available_switches=[starmie_bench],
+            team={"p1: Pikachu": pikachu, "p1: Starmie": starmie_bench},
+            opponent_team={
+                "p2: Gyarados": opp_gyarados,
+                "p2: Snorlax": opp_snorlax,
+                "p2: Lapras": opp_lapras,
+            },
+            force_switch=False,
+            won=None,
+            finished=False,
+            opponent_username="fair-opponent",
+            max_team_size=6,
+        )
+        extract_battle_state(battle_t1, tracker=tracker)
+
+        # Advance to turn 2: opponent attacked Pikachu with Hyper Beam without KOing -> must recharge!
+        # Also paralyze Pikachu -> 0.25x Speed so Gyarados now moves first!
+        pikachu.set_hp("45/100")
+        pikachu._status = Status.PAR
+        opp_gyarados.set_hp("50/100")
+        opp_gyarados._moves["hyperbeam"]._is_last_used = True
+        opp_gyarados._moves["hyperbeam"]._current_pp -= 1
+        battle_t1.turn = 2
+
+        # Hypothetical opp_battle with hidden sets MUST be ignored cleanly.
+        battle_t1.opp_battle = SimpleNamespace(
+            active_pokemon=_make_pokemon("gyarados", move_ids=["splash", "tackle"], active=True)
+        )
+        serialized_a = serialize_state_for_llm(extract_battle_state(battle_t1, tracker=tracker))
+
+        battle_t1.opp_battle = SimpleNamespace(
+            active_pokemon=_make_pokemon("gyarados", move_ids=["earthquake", "hydropump"], active=True)
+        )
+        serialized_b = serialize_state_for_llm(extract_battle_state(battle_t1, tracker=tracker))
+        self.assertEqual(serialized_a, serialized_b)
+        self.assertNotIn("splash", serialized_a)
+
+        payload = json.loads(serialized_a)
+
+        # Speed order with Gen 1 0.25x paralysis + crit rate (BaseSpeed / 512)
+        self.assertIn("my_effective_speed", payload)
+        self.assertIn("opp_effective_speed", payload)
+        self.assertLess(payload["my_effective_speed"], payload["opp_effective_speed"])
+        self.assertEqual(payload["moves_first"], "opponent")
+        self.assertAlmostEqual(payload["outspeeds"], 0.0)
+        self.assertGreater(payload["my_crit_rate_pct"], 0.0)
+        self.assertGreater(payload["opp_crit_rate_pct"], 0.0)
+
+        # Per-move damage %, KO label & 8x high-crit rate
+        moves_by_id = {m["id"]: m for m in payload["my_moves"]}
+        tbolt = moves_by_id["thunderbolt"]
+        self.assertEqual(tbolt["ko_label"], "OHKO")
+        self.assertGreaterEqual(tbolt["expected_damage_pct"], 50.0)
+        self.assertEqual(tbolt["type_multiplier"], 4.0)
+        slash_move = moves_by_id["slash"]
+        self.assertAlmostEqual(slash_move["crit_rate_pct"], 99.6)
+        self.assertEqual(moves_by_id["thunderwave"]["crit_rate_pct"], 0.0)
+
+        # Clauses & 4-turn short history
+        self.assertTrue(payload["sleep_clause_active"])
+        self.assertTrue(payload["freeze_clause_active"])
+        self.assertTrue(payload["opp_must_recharge"])
+        self.assertIn("my_sleep_turns", payload)
+        self.assertIn("opp_sleep_turns", payload)
+        self.assertIsInstance(payload["recent_history"], list)
+        self.assertEqual(len(payload["recent_history"]), 1)
+        self.assertEqual(payload["recent_history"][0]["turns_ago"], 1)
+        self.assertGreater(payload["recent_history"][0]["opp_dmg_pct"], 0.0)
+
+        # Bayesian threat probabilities alongside /randbats tooltip on opponent_active & opponent_bench
+        opp_act = payload["opponent_active"]
+        for key in (
+            "revealed_moves",
+            "possible_unrevealed_moves",
+            "slots_remaining",
+            "prob_sleep",
+            "prob_para",
+            "prob_explosion",
+            "prob_recovery",
+            "prob_setup",
+            "prob_freeze_ice",
+            "expected_unrevealed_max_dmg",
+        ):
+            self.assertIn(key, opp_act)
+
+        snorlax_bench = [m for m in payload["opponent_bench"] if m["species"] == "snorlax"][0]
+        self.assertIn("prob_explosion", snorlax_bench)
+        self.assertIn("prob_para", snorlax_bench)
+
+        # Living my_bench speed/type/pivot matchup fields
+        self.assertEqual(len(payload["my_bench"]), 1)
+        starmie_payload = payload["my_bench"][0]
+        self.assertEqual(starmie_payload["species"], "starmie")
+        self.assertIn(starmie_payload["speed_vs_opp_active"], {"faster", "slower", "tie"})
+        self.assertIn(starmie_payload["type_matchup"], {"favorable", "neutral", "unfavorable"})
+        self.assertIn("opp_expected_damage_vs_bench", starmie_payload)
+        self.assertIn("bench_max_expected_damage_vs_opp", starmie_payload)
+        self.assertIn("bench_is_safe_pivot", starmie_payload)
+
+    def test_per_model_thinking_and_max_tokens_settings_resolution(self) -> None:
+        with patch.dict(
+            "os.environ",
+            {
+                "NVIDIA_API_KEY": "nvapi-dummy",
+                "ZAI_API_KEY": "zai-dummy",
+                "OPENROUTER_API_KEY": "or-dummy",
+            },
+            clear=True,
+        ):
+            nim_think = LLMHarnessPlayer(
+                agent_name="nim-think",
+                metrics_store=self.store,
+                model_name="nvidia:minimaxai/minimax-m3.1-flash",
+                thinking="enabled",
+                max_tokens=768,
+                start_listening=False,
+            )
+            self.addCleanup(nim_think.close)
+            self.assertEqual((nim_think.agent.model_settings or {}).get("max_tokens"), 768)
+            self.assertIsNone((nim_think.agent.model_settings or {}).get("extra_body"))
+
+            nim_none = LLMHarnessPlayer(
+                agent_name="nim-none",
+                metrics_store=self.store,
+                model_name="nvidia:poolside/laguna-xs-2.1",
+                thinking="none",
+                max_tokens=384,
+                prompted_output=True,
+                start_listening=False,
+            )
+            self.addCleanup(nim_none.close)
+            self.assertEqual((nim_none.agent.model_settings or {}).get("max_tokens"), 384)
+            self.assertIsNone((nim_none.agent.model_settings or {}).get("extra_body"))
+
+            or_player = LLMHarnessPlayer(
+                agent_name="or-test",
+                metrics_store=self.store,
+                model_name="openrouter:google/gemini-2.5-flash",
+                max_tokens=512,
+                start_listening=False,
+            )
+            self.addCleanup(or_player.close)
+            self.assertEqual(or_player.agent.model.model_name, "google/gemini-2.5-flash")
+            self.assertEqual((or_player.agent.model_settings or {}).get("max_tokens"), 512)

@@ -23,10 +23,13 @@ from pydantic_ai.exceptions import ModelRateLimitError
 from pydantic_ai.models import Model
 from pydantic_ai.settings import ModelSettings
 
+from poke_harness.core.gen1_physics import HIGH_CRIT_MOVES, boost_multiplier, est_stat
 from poke_harness.core.gen1_randbats import get_randbats_move_tooltip
 from poke_harness.core.harness import AgentDecision, HarnessPlayer
-from poke_harness.core.state import BattleState
+from poke_harness.core.state import ActivePokemonState, BattleState, HistoryTurnState
 from poke_harness.core.storage import MetricsStore
+
+HARNESS_VERSION = "gen1-bench-2.0"
 
 logger = logging.getLogger(__name__)
 
@@ -215,14 +218,9 @@ LLM_EXCLUDED_MOVE_FIELDS: frozenset[str] = frozenset(
     }
 )
 
-_LLM_BENCH_EXCLUDED_FIELDS: set[str] = {
-    "opp_expected_damage_vs_bench",
-    "bench_max_expected_damage_vs_opp",
-    "bench_is_safe_pivot",
-}
+_LLM_BENCH_EXCLUDED_FIELDS: set[str] = set()
 
-
-_LLM_BELIEF_FIELDS: set[str] = {
+_LLM_BELIEF_FIELDS: tuple[str, ...] = (
     "prob_sleep",
     "prob_para",
     "prob_explosion",
@@ -230,15 +228,77 @@ _LLM_BELIEF_FIELDS: set[str] = {
     "prob_setup",
     "prob_freeze_ice",
     "expected_unrevealed_max_dmg",
-}
-_LLM_BENCH_BELIEF_FIELDS: set[str] = {
+)
+_LLM_BENCH_BELIEF_FIELDS: tuple[str, ...] = (
     "prob_sleep",
     "prob_para",
     "prob_explosion",
     "prob_recovery",
     "prob_setup",
     "prob_freeze_ice",
-}
+)
+
+
+def _compute_effective_speed(active: ActivePokemonState) -> float:
+    """Compute Gen 1 effective Speed accounting for level, boosts, and 0.25x paralysis."""
+    spe_boost = boost_multiplier(active.boosts.get("spe", 0))
+    status = (active.status or "").strip().lower()
+    par_mult = 0.25 if status == "par" else 1.0
+    return float(est_stat(active.base_speed, active.level) * spe_boost * par_mult)
+
+
+def _compute_gen1_crit_rate_pct(base_speed: int, *, high_crit: bool = False) -> float:
+    """Compute Gen 1 critical hit percentage from BaseSpeed (~BaseSpeed / 512, 8x high-crit)."""
+    base_t = max(1, int(base_speed) // 2)
+    prob = min(255, base_t * 8) / 256.0 if high_crit else min(255, base_t) / 256.0
+    return round(prob * 100.0, 1)
+
+
+def _compute_ko_label(expected_damage: float, opp_hp_fraction: float) -> str | None:
+    """Classify deterministic expected damage against opponent remaining HP fraction."""
+    if expected_damage <= 0.0:
+        return None
+    if expected_damage >= opp_hp_fraction:
+        return "OHKO"
+    if expected_damage * 2.0 >= opp_hp_fraction:
+        return "2HKO"
+    return None
+
+
+def _summarize_history_entry(entry: HistoryTurnState, turns_ago: int) -> dict[str, Any]:
+    """Convert one compact HistoryTurnState slot into a human- and LLM-readable summary."""
+    if entry.my_was_switch >= 0.5:
+        my_action = "switch"
+    elif entry.my_used_recovery >= 0.5:
+        my_action = "recovery"
+    elif entry.my_used_status >= 0.5:
+        my_action = "status"
+    else:
+        my_action = "attack"
+
+    if entry.opp_was_switch >= 0.5:
+        opp_action = "switch"
+    elif entry.opp_used_recovery >= 0.5:
+        opp_action = "recovery"
+    elif entry.opp_used_status >= 0.5:
+        opp_action = "status"
+    else:
+        opp_action = "attack"
+
+    summary: dict[str, Any] = {
+        "turns_ago": turns_ago,
+        "my_action": my_action,
+        "my_dmg_pct": round(float(entry.my_dmg_dealt_frac) * 100.0, 1),
+        "opp_action": opp_action,
+        "opp_dmg_pct": round(float(entry.opp_dmg_dealt_frac) * 100.0, 1),
+    }
+    if entry.my_fainted_event >= 0.5:
+        summary["my_fainted"] = True
+    if entry.opp_fainted_event >= 0.5:
+        summary["opp_fainted"] = True
+    if entry.status_inflicted_event >= 0.5:
+        summary["status_inflicted"] = True
+    return summary
 
 
 @lru_cache(maxsize=1)
@@ -263,7 +323,7 @@ def estimate_token_count(text: str) -> int:
 
 
 def serialize_state_for_llm(state: BattleState) -> str:
-    """Serialize ``BattleState`` for the LLM prompt with official `/randbats` opponent pools."""
+    """Serialize ``BattleState`` for the LLM prompt with fair-play parity telemetry."""
     payload = state.model_dump(
         exclude={
             "history": True,
@@ -271,19 +331,57 @@ def serialize_state_for_llm(state: BattleState) -> str:
             "opp_sleep_turns_norm": True,
             "my_toxic_counter_norm": True,
             "opp_toxic_counter_norm": True,
-            "opp_must_recharge": True,
             "my_consecutive_switches_norm": True,
             "my_moves": {"__all__": set(LLM_EXCLUDED_MOVE_FIELDS)},
-            "my_bench": {"__all__": _LLM_BENCH_EXCLUDED_FIELDS},
             "my_active": {"revealed_moves", *_LLM_BELIEF_FIELDS},
-            "opponent_active": {
-                "offensive_multiplier",
-                "defensive_multiplier",
-                *_LLM_BELIEF_FIELDS,
-            },
-            "opponent_bench": {"__all__": _LLM_BENCH_BELIEF_FIELDS},
+            "opponent_active": {"offensive_multiplier", "defensive_multiplier"},
         }
     )
+
+    my_eff_spe = _compute_effective_speed(state.my_active)
+    opp_eff_spe = _compute_effective_speed(state.opponent_active)
+    if my_eff_spe > opp_eff_spe:
+        moves_first = "me"
+    elif my_eff_spe < opp_eff_spe:
+        moves_first = "opponent"
+    else:
+        moves_first = "tie"
+
+    payload["my_effective_speed"] = round(my_eff_spe, 1)
+    payload["opp_effective_speed"] = round(opp_eff_spe, 1)
+    payload["moves_first"] = moves_first
+    payload["my_crit_rate_pct"] = _compute_gen1_crit_rate_pct(state.my_active.base_speed)
+    payload["opp_crit_rate_pct"] = _compute_gen1_crit_rate_pct(state.opponent_active.base_speed)
+
+    payload["sleep_clause_active"] = bool(state.opponent_has_sleep)
+    payload["freeze_clause_active"] = bool(state.opponent_has_freeze)
+    payload["my_sleep_turns"] = int(round(float(state.my_sleep_turns_norm) * 7.0))
+    payload["opp_sleep_turns"] = int(round(float(state.opp_sleep_turns_norm) * 7.0))
+    payload["opp_must_recharge"] = bool(state.opp_must_recharge)
+    payload["recent_history"] = [
+        _summarize_history_entry(entry, turns_ago)
+        for turns_ago, entry in enumerate(state.history[:4], start=1)
+        if getattr(entry, "exists", 1.0) >= 0.5
+    ]
+
+    opp_hp_frac = float(state.opponent_active.hp_fraction)
+    moves_payload = payload.get("my_moves")
+    if isinstance(moves_payload, list):
+        for idx, move_info in enumerate(state.my_moves):
+            if idx < len(moves_payload) and isinstance(moves_payload[idx], dict):
+                dmg_frac = float(move_info.expected_damage)
+                is_high_crit = (move_info.id or "").strip().lower() in HIGH_CRIT_MOVES
+                crit_pct = (
+                    0.0
+                    if move_info.category == "status"
+                    else _compute_gen1_crit_rate_pct(
+                        state.my_active.base_speed,
+                        high_crit=is_high_crit,
+                    )
+                )
+                moves_payload[idx]["expected_damage_pct"] = round(dmg_frac * 100.0, 1)
+                moves_payload[idx]["ko_label"] = _compute_ko_label(dmg_frac, opp_hp_frac)
+                moves_payload[idx]["crit_rate_pct"] = crit_pct
 
     opp_active_tooltip = get_randbats_move_tooltip(
         state.opponent_active.species,
@@ -291,6 +389,37 @@ def serialize_state_for_llm(state: BattleState) -> str:
     )
     if isinstance(payload.get("opponent_active"), dict):
         payload["opponent_active"].update(opp_active_tooltip)
+        for key in _LLM_BELIEF_FIELDS:
+            if key in payload["opponent_active"]:
+                payload["opponent_active"][key] = round(
+                    float(payload["opponent_active"][key]), 3
+                )
+
+    bench_payload = payload.get("my_bench")
+    if isinstance(bench_payload, list):
+        for idx, bench_mon in enumerate(state.my_bench):
+            if idx < len(bench_payload) and isinstance(bench_payload[idx], dict):
+                entry = bench_payload[idx]
+                for dmg_key in ("opp_expected_damage_vs_bench", "bench_max_expected_damage_vs_opp"):
+                    if dmg_key in entry:
+                        entry[dmg_key] = round(float(entry[dmg_key]), 3)
+                if not bench_mon.fainted:
+                    if bench_mon.bench_outspeeds > 0.5:
+                        entry["speed_vs_opp_active"] = "faster"
+                    elif bench_mon.bench_outspeeds < 0.5:
+                        entry["speed_vs_opp_active"] = "slower"
+                    else:
+                        entry["speed_vs_opp_active"] = "tie"
+
+                    if (
+                        (bench_mon.offensive_multiplier >= 2.0 and bench_mon.defensive_multiplier <= 1.0)
+                        or (bench_mon.defensive_multiplier < 1.0 and bench_mon.offensive_multiplier >= 1.0)
+                    ):
+                        entry["type_matchup"] = "favorable"
+                    elif bench_mon.defensive_multiplier >= 2.0:
+                        entry["type_matchup"] = "unfavorable"
+                    else:
+                        entry["type_matchup"] = "neutral"
 
     opp_bench_payload = payload.get("opponent_bench")
     if isinstance(opp_bench_payload, list):
@@ -302,6 +431,11 @@ def serialize_state_for_llm(state: BattleState) -> str:
                         getattr(opp_bench_mon, "revealed_moves", ()),
                     )
                 )
+                for key in _LLM_BENCH_BELIEF_FIELDS:
+                    if key in opp_bench_payload[idx]:
+                        opp_bench_payload[idx][key] = round(
+                            float(opp_bench_payload[idx][key]), 3
+                        )
 
     return json.dumps(payload, separators=(",", ":"))
 
@@ -310,68 +444,65 @@ COMPACT_SYSTEM_PROMPT = """\
 You are a competitive Gen 1 Pokémon battle agent.
 Analyze the provided BattleState JSON and select the optimal action.
 Key precomputed fields:
-- global: `outspeeds` (1.0=you are faster, 0.0=opponent is faster, 0.5=tie, accounting for level, boosts, and paralysis), `opponent_has_sleep` (Sleep Clause), `opponent_has_freeze` (Freeze Clause), `opp_unrevealed_count` (unrevealed opponent Pokémon), `opp_max_expected_damage` / `opp_can_ko_me` (opponent threat on your active), `opp_has_revealed_recovery`, `opp_has_revealed_status`.
-- my_moves: `expected_damage` (real Gen 1 damage estimate as fraction of opponent max HP, accounting for level, STAB, effectiveness, burn, screens, and stat boosts/defenses), `kills_opponent`, `type_multiplier`, `is_stab`, `base_power`, `accuracy`, `category`, `pp_fraction`.
-- my_active / opponent_active: `hp_fraction`, `level`, `types`, `status`, `boosts`, base stats (`base_hp`, `base_atk`, `base_def`, `base_spa`, `base_spd`, `base_speed`), volatiles/screens (`has_substitute`, `is_confused`, `has_leech_seed`, `is_trapped`, `has_reflect`, `has_light_screen`), plus `offensive_multiplier` and `defensive_multiplier` on `my_active`, and `/randbats` `revealed_moves`, `possible_unrevealed_moves`, `slots_remaining` on `opponent_active` and `opponent_bench`.
-- my_bench: `offensive_multiplier`, `defensive_multiplier`, `bench_outspeeds`, `can_switch`, `fainted`, `is_burned_or_poisoned`.
-- opponent_bench: revealed opponent Pokémon (`hp_fraction`, `is_fainted`, `is_incapacitated`, `is_paralyzed`, `offensive_vs_my_active`, `defensive_vs_my_active`, `revealed_moves`, `possible_unrevealed_moves`, `slots_remaining`).
+- global speed & clauses: `my_effective_speed`, `opp_effective_speed`, `moves_first`, `outspeeds`, `my_crit_rate_pct`, `opp_crit_rate_pct`, `sleep_clause_active` (`opponent_has_sleep`), `freeze_clause_active` (`opponent_has_freeze`), `my_sleep_turns`, `opp_sleep_turns`, `opp_must_recharge`, `recent_history` (last 4 turns), `opp_unrevealed_count`, `opp_max_expected_damage`, `opp_can_ko_me`, `opp_has_revealed_recovery`, `opp_has_revealed_status`.
+- my_moves: `expected_damage`, `expected_damage_pct`, `ko_label` (`"OHKO"`/`"2HKO"`), `crit_rate_pct`, `kills_opponent`, `type_multiplier`, `is_stab`, `base_power`, `accuracy`, `category`, `pp_fraction`.
+- opponent_active / opponent_bench: `/randbats` `revealed_moves`, `possible_unrevealed_moves`, `slots_remaining`, plus Bayesian probabilities (`prob_sleep`, `prob_para`, `prob_explosion`, `prob_recovery`, `prob_setup`, `prob_freeze_ice`, `expected_unrevealed_max_dmg`).
+- my_bench: `offensive_multiplier`, `defensive_multiplier`, `bench_outspeeds`, `speed_vs_opp_active`, `type_matchup`, `opp_expected_damage_vs_bench`, `bench_max_expected_damage_vs_opp`, `bench_is_safe_pivot`, `can_switch`, `fainted`, `is_burned_or_poisoned`.
 - `force_switch`: when true, you must switch to a healthy bench Pokémon with `can_switch=true`.
 
 Rules:
-1. Choose `action_id` strictly from the provided `legal_action_ids` list (exact string match).
-2. Provide a concise 1-sentence `reasoning` justifying your choice."""
+1. Write `reasoning` FIRST (max 2-3 concise sentences covering speed order, expected damage/KO, status/clauses, and switch safety).
+2. Choose `action_id` strictly from the provided `legal_action_ids` list (exact string match)."""
 
 CACHE_FRIENDLY_SYSTEM_PROMPT = """\
 You are an elite Generation 1 (RBY) Random Battles competitive Pokémon agent.
-Your sole objective on every turn is to maximize your probability of winning the battle strictly from public, legal turn information and precomputed state telemetry. You must treat opponent unrevealed moves and unrevealed bench members as uncertain random variables governed by the official Gen 1 Random Battles species pools provided in the turn payload.
+Your sole objective on every turn is to maximize your probability of winning the battle strictly from public, legal turn information and precomputed state telemetry. You must treat opponent unrevealed moves and unrevealed bench members as uncertain random variables governed by the official Gen 1 Random Battles species pools and Bayesian threat estimates provided in the turn payload.
 
 ======================================================================
 1. CORE GENERATION 1 MECHANICS & COMPETITIVE RULES
 ======================================================================
-- Sleep Clause & Sleep Turn Mechanics: Standard Sleep Clause forbids putting more than one non-fainted opposing Pokémon to sleep at the same time (`opponent_has_sleep=true`). Never click a sleep-inducing status move when `opponent_has_sleep` is true or when the opposing active Pokémon already has a major status condition, because the move will fail and waste a critical turn. Remember that in Generation 1, waking up from sleep consumes the Pokémon's entire turn: a waking Pokémon cannot attack on the turn it wakes, giving faster threats a free attack or setup turn.
-- Freeze Clause & Frozen Status: Standard Freeze Clause prevents freezing a second opposing Pokémon while `opponent_has_freeze` is true. Crucially, in Generation 1 frozen Pokémon NEVER thaw naturally on their own; they stay frozen indefinitely unless hit by an opponent's non-KO Fire-type move (or cleared by status-resetting moves). Because Freeze is essentially a permanent incapacitation, inflicting or avoiding `Blizzard` (90% accuracy and 10% freeze chance in Gen 1) and `Ice Beam` (10% freeze chance) swings endgame races dramatically. Treat frozen teammates as unusable switch-ins unless you specifically need a free sacrifice turn to bring in a cleaner safely.
-- Gen 1 Critical Hits (`BaseSpeed / 512`): In Generation 1, critical hit rate depends directly on the attacker's unmodified base Speed rather than a flat low percentage: normal moves have a critical chance of `floor(BaseSpeed / 2) / 256` (approximately `BaseSpeed / 512`, so fast attackers crit far more often than slow walls). High-critical-hit moves (such as Slash, Razor Leaf, Crabhammer, or Karate Chop) multiply that rate by 8x (`min(255, 8 * floor(BaseSpeed / 2)) / 256`), guaranteeing a ~99.6% (255/256) critical rate whenever BaseSpeed >= 64. Critically, in Generation 1 a critical hit IGNORES ALL stat boosts and stat drops (both the attacker's positive or negative stages and the defender's positive or negative stages, including Burn's Attack halving and defensive screens `has_reflect` / `has_light_screen`). Therefore, defensive setup behind screens or boost-stacking is always vulnerable to fast high-crit attackers, while a burned or dropped attacker can still fish for critical hits against boosted walls.
+- Sleep Clause & Sleep Turn Mechanics: Standard Sleep Clause forbids putting more than one non-fainted opposing Pokémon to sleep at the same time (`sleep_clause_active=true` / `opponent_has_sleep=true`). Never click a sleep-inducing status move when `sleep_clause_active` is true or when the opposing active Pokémon already has a major status condition, because the move will fail and waste a critical turn. Remember that in Generation 1, waking up from sleep consumes the Pokémon's entire turn: a waking Pokémon cannot attack on the turn it wakes, giving faster threats a free attack or setup turn. Track `my_sleep_turns` and `opp_sleep_turns` carefully.
+- Freeze Clause & Frozen Status: Standard Freeze Clause prevents freezing a second opposing Pokémon while `freeze_clause_active=true` / `opponent_has_freeze=true`. Crucially, in Generation 1 frozen Pokémon NEVER thaw naturally on their own; they stay frozen indefinitely unless hit by an opponent's non-KO Fire-type move (or cleared by status-resetting moves). Because Freeze is essentially a permanent incapacitation, inflicting or avoiding `Blizzard` (90% accuracy and 10% freeze chance in Gen 1) and `Ice Beam` (10% freeze chance) swings endgame races dramatically. Treat frozen teammates as unusable switch-ins unless you specifically need a free sacrifice turn to bring in a cleaner safely.
+- Gen 1 Critical Hits (`BaseSpeed / 512`): In Generation 1, critical hit rate depends directly on the attacker's unmodified base Speed rather than a flat low percentage: normal moves have a critical chance of `floor(BaseSpeed / 2) / 256` (approximately `BaseSpeed / 512`, so fast attackers crit far more often than slow walls). High-critical-hit moves (such as Slash, Razor Leaf, Crabhammer, or Karate Chop) multiply that rate by 8x (`min(255, 8 * floor(BaseSpeed / 2)) / 256`), guaranteeing a ~99.6% (255/256) critical rate whenever BaseSpeed >= 64. Critically, in Generation 1 a critical hit IGNORES ALL stat boosts and stat drops (both the attacker's positive or negative stages and the defender's positive or negative stages, including Burn's Attack halving and defensive screens `has_reflect` / `has_light_screen`). Therefore, defensive setup behind screens or boost-stacking is always vulnerable to fast high-crit attackers, while a burned or dropped attacker can still fish for critical hits against boosted walls. Check `crit_rate_pct`, `my_crit_rate_pct`, and `opp_crit_rate_pct`.
 - Gen 1 Paralysis Mechanics (`0.25x` Speed): Paralysis reduces effective Speed to 25% (`0.25x`) of its normal value in Generation 1 (a harsher penalty than later generations) and applies a 25% chance of full paralysis each turn, while also blocking Sleep and Freeze. Be mindful of the Gen 1 stat-recalculation quirk: any Speed-boosting move used while paralyzed recalculates Speed and removes the paralysis Speed drop until a new speed drop or switch occurs; conversely, inflicting paralysis after a foe boosts immediately clamps their Speed by 0.25x.
-- Hyper Beam Recharge Rule: In Generation 1, `Hyper Beam` skips its mandatory recharge turn whenever the attack knocks out the defending Pokémon OR breaks the defender's Substitute. If the defender survives above 0 HP without a faint or Substitute break, the user MUST spend the very next turn recharging and cannot switch or select another move. Only select `Hyper Beam` when `kills_opponent` is true, when it reliably finishes a weakened target within damage-roll variance, or when you intentionally accept a forced recharge sacrifice.
+- Hyper Beam Recharge Rule: In Generation 1, `Hyper Beam` skips its mandatory recharge turn whenever the attack knocks out the defending Pokémon OR breaks the defender's Substitute. If the defender survives above 0 HP without a faint or Substitute break, the user MUST spend the very next turn recharging (`opp_must_recharge=true`) and cannot switch or select another move. Only select `Hyper Beam` when `kills_opponent` / `ko_label=="OHKO"` holds, when it reliably finishes a weakened target within damage-roll variance, or when you intentionally accept a forced recharge sacrifice. Conversely, when `opp_must_recharge=true`, capitalize on the opponent's completely immobilized turn to KO, heal, or set up safely.
 - Gen 1 Type Chart Quirks & Ghost -> Psychic Immunity: There are NO Dark, Steel, or Fairy types in Generation 1. Ghost-type moves have **0x immunity** against Psychic-type targets (`Ghost -> Psychic = 0x` due to the classic Gen 1 programming bug, while Night Shade deals fixed level damage unaffected by type). Additionally, Bug and Poison are mutually 2x super effective against each other, Ice deals neutral 1x (not resisted 0.5x) damage to Fire types, and Ground-type targets are completely 0x immune to Electric-type damaging moves (as well as Thunder Wave). Verify `type_multiplier` before clicking any offensive move.
 - Unified Special Stat & Physical/Special Split: Generation 1 uses a single unified Special stat (`spa` and `spd` share the same value), so Special boosts like `Amnesia` raise both Special attack damage and Special defense durability at the same time (+2 stages doubles Special offense and defense). Move category (`physical` vs `special`) is determined strictly by elemental type: Normal, Fighting, Flying, Ground, Rock, Bug, and Ghost moves are physical (using Attack vs Defense and affected by Reflect and Burn); Fire, Water, Grass, Electric, Ice, and Psychic moves are special (using Special vs Special and affected by Light Screen).
 - Other Crucial Gen 1 Rules: Burn halves physical Attack (`0.5x`) and deals residual damage each turn, though critical hits ignore the burn penalty. Explosion and Self-Destruct temporarily halve the target's Defense (`0.5x`) during damage calculation (effective doubled base power), making them lethal wall-breakers when your Pokémon is low on HP or paralyzed, though they immediately KO the user. Partial-trapping moves (such as Wrap, Clamp, Fire Spin, and Bind) prevent a slower trapped target from acting on subsequent turns while dealing chip damage unless the user misses or switches out. Gen 1 Substitute blocks direct status moves poorly compared to later gens and still allows Explosion/Self-Destruct user fainting quirks, while Rest clears non-faint status in exchange for 2 guaranteed sleep turns. Every 100%-accuracy move still retains the 1/256 Gen 1 miss chance (~0.4%), so never assume non-100%-reliable moves cannot miss when budgeting thin margins.
 
 ======================================================================
-2. INPUT STATE & OFFICIAL `/randbats` POOL SPECIFICATION
+2. INPUT STATE, CALCULATOR & OFFICIAL `/randbats` SPECIFICATION
 ======================================================================
 Each user turn provides the compact JSON `BattleState` plus `legal_action_ids`:
-- Global tactical telemetry:
-  - `turn`: Current battle turn integer.
-  - `outspeeds`: Precomputed Gen 1 speed comparison (`1.0` = you move first, `0.0` = opponent moves first, `0.5` = exact speed tie), already accounting for levels, stat boosts, and the Gen 1 `0.25x` paralysis multiplier.
-  - `opponent_has_sleep` / `opponent_has_freeze`: Track Sleep Clause and Freeze Clause compliance across the opponent's whole team.
-  - `opp_unrevealed_count`: Number of opposing team slots (`0..6`) not yet revealed on the field.
-  - `opp_max_expected_damage` / `opp_can_ko_me`: Highest estimated damage fraction against your active Pokémon across known opponent moves (plus unrevealed STAB heuristic when moves remain unrevealed) and whether the foe currently threatens a KO.
-  - `opp_has_revealed_recovery` / `opp_has_revealed_status`: True if the active opponent has already shown reliable recovery or status moves.
-  - `force_switch`: If true, your active Pokémon fainted or must switch; only legal `"switch:<species>"` choices are valid.
-- `my_moves`: Each available move includes `id`, `type`, `category`, `base_power`, `accuracy`, `type_multiplier`, `is_stab`, `expected_damage` (fraction of opponent max HP accounting for level, STAB, effectiveness, burn, screens, and boosts), `kills_opponent`, `accuracy_weighted_damage`, and `pp_fraction`. Never pick a move with `pp_fraction == 0.0` unless Struggle/only option.
-- `my_active` & `my_bench`: Inspect `hp_fraction`, `level`, `types`, `status`, `boosts`, base stats (`base_hp`, `base_atk`, `base_def`, `base_spa`, `base_spd`, `base_speed`), active screens/volatiles (`has_substitute`, `is_confused`, `has_leech_seed`, `is_trapped`, `has_reflect`, `has_light_screen`), and `offensive_multiplier` / `defensive_multiplier`. Bench slots also provide `can_switch`, `fainted`, `bench_outspeeds`, and `is_burned_or_poisoned`.
-- Official `/randbats` Pools on `opponent_active` & `opponent_bench`:
+- Deterministic Speed, Clauses & Short History:
+  - `my_effective_speed` vs `opp_effective_speed` and `moves_first` (`"me"` | `"opponent"` | `"tie"`, alongside `outspeeds`): exact Gen 1 Speed comparison accounting for levels, stat boosts, and the `0.25x` paralysis multiplier, plus `my_crit_rate_pct` and `opp_crit_rate_pct`.
+  - `sleep_clause_active` / `opponent_has_sleep`, `freeze_clause_active` / `opponent_has_freeze`, `my_sleep_turns`, `opp_sleep_turns`, and `opp_must_recharge`: exact clause and volatile turn flags.
+  - `recent_history`: compact summary of up to the last 4 turns (`turns_ago`, `my_action`, `my_dmg_pct`, `opp_action`, `opp_dmg_pct`, plus KO/status flags) to detect switches, damage trades, and passive/recovery patterns.
+  - `opp_unrevealed_count`, `opp_max_expected_damage`, `opp_can_ko_me`, `opp_has_revealed_recovery`, `opp_has_revealed_status`, and `force_switch`.
+- `my_moves` (Deterministic Gen 1 Damage Calculator): Each available move includes `id`, `type`, `category`, `base_power`, `accuracy`, `type_multiplier`, `is_stab`, `expected_damage` (fraction of opponent max HP), `expected_damage_pct` (percentage of opponent max HP), `ko_label` (`"OHKO"`, `"2HKO"`, or `null`), `crit_rate_pct`, `kills_opponent`, `accuracy_weighted_damage`, and `pp_fraction`. Never pick a move with `pp_fraction == 0.0` unless Struggle/only option.
+- `my_active` & `my_bench` Matchups: Inspect `hp_fraction`, `level`, `types`, `status`, `boosts`, base stats (`base_hp`, `base_atk`, `base_def`, `base_spa`, `base_spd`, `base_speed`), volatiles/screens (`has_substitute`, `is_confused`, `has_leech_seed`, `is_trapped`, `has_reflect`, `has_light_screen`), and `offensive_multiplier` / `defensive_multiplier`. Living `my_bench` entries also provide `can_switch`, `fainted`, `bench_outspeeds`, `speed_vs_opp_active`, `type_matchup`, `opp_expected_damage_vs_bench`, `bench_max_expected_damage_vs_opp`, `bench_is_safe_pivot`, and `is_burned_or_poisoned`.
+- Official `/randbats` Pools & Bayesian Threat Probabilities (`opponent_active` & `opponent_bench`):
   - `revealed_moves`: Exact move IDs already observed publicly from that opposing Pokémon in this battle.
   - `possible_unrevealed_moves`: The exact public pool of remaining legal `gen1randombattle` moves that species can still carry (`full_species_pool - revealed_moves`), identical to Showdown's `/randbats` tooltip.
-  - `slots_remaining`: Exact count of unknown moveslots remaining on that opponent (`4 - len(revealed_moves)`). When `slots_remaining == 0`, the opponent's full 4-move set is completely known and `possible_unrevealed_moves` is empty. When `slots_remaining > 0`, always evaluate dangerous unrevealed moves in `possible_unrevealed_moves`—especially Sleep moves, Paralysis moves, Explosion/Self-Destruct, Setup boosts, Freeze/Blizzard, or hidden super-effective coverage—before risking a key sweeper or fragile defensive switch.
+  - `slots_remaining`: Exact count of unknown moveslots remaining on that opponent (`4 - len(revealed_moves)`).
+  - Bayesian probabilities (`prob_sleep`, `prob_para`, `prob_explosion`, `prob_recovery`, `prob_setup`, `prob_freeze_ice`, plus `expected_unrevealed_max_dmg` on `opponent_active`): legal posterior probabilities conditioned on `possible_unrevealed_moves` and `slots_remaining`. Always weigh high `prob_sleep`, `prob_para`, `prob_explosion`, or `prob_freeze_ice` before risking a key sweeper or staying in unnecessarily.
 
 ======================================================================
 3. TACTICAL DECISION PRIORITY FRAMEWORK
 ======================================================================
 Evaluate candidate actions in `legal_action_ids` in this order:
-1. Mandatory Switches (`force_switch=true`): Choose a healthy `can_switch=true` Pokémon with strong `defensive_multiplier` against the active threat, favorable `offensive_multiplier`, and enough Speed (`bench_outspeeds`) to threaten or revenge-kill without immediately fainting on entry. Preserve win-condition sweepers at high HP when a weakened sacrifice can absorb a hit.
-2. Guaranteed KOs & Speed Control: When `outspeeds == 1.0` and an accurate attack has `kills_opponent=true` (or comfortably covers a faint roll without risky recharge unless fatal), take the guaranteed KO unless preserving your health against a threatening switch-in strictly dominates. Remember priority moves break normal speed ordering.
-3. Status & Clause Discipline: Against faster or bulky un-statused foes when no KO is available, spreading Paralysis (or Sleep when `opponent_has_sleep=false`) creates massive long-term value. Never duplicate status into an already statused target or violate Sleep Clause. Against paralyzed targets, weigh full-paralysis turns against your own HP loss.
-4. Respect Unrevealed `/randbats` Coverage: Before staying in or boosting, check `opponent_active.possible_unrevealed_moves` and `slots_remaining`. Do not greedily set up in front of an opponent that still has sleep, paralysis, Explosion/Self-Destruct, or lethal super-effective coverage unrevealed unless you outspeed and KO or already hold Substitute/status protection.
-5. Defensive Pivoting & Endgame Discipline: Switch proactively when `opp_can_ko_me=true` and your active Pokémon is vital later while a bench teammate (`can_switch=true`) resists the active foe's revealed and likely `/randbats` moves cleanly (`defensive_multiplier < 1.0`). Avoid aimless back-and-forth switch loops that concede free setup or recovery turns. Trade self-KO moves only for high-value threats or guaranteed momentum swings, and protect your remaining healthy sweepers in close endgames.
+1. Mandatory Switches (`force_switch=true`): Choose a healthy `can_switch=true` Pokémon with `bench_is_safe_pivot=true` or favorable `type_matchup` (`defensive_multiplier < 1.0`, low `opp_expected_damage_vs_bench`) and high `bench_max_expected_damage_vs_opp` / `speed_vs_opp_active` to threaten or revenge-kill cleanly. Preserve win-condition sweepers at high HP when a weakened sacrifice can absorb a hit.
+2. Guaranteed KOs & Speed Control: When `moves_first == "me"` (`outspeeds == 1.0`) and an accurate attack has `ko_label == "OHKO"` / `kills_opponent=true` (or safely threatens a KO while `opp_must_recharge=true`), take the KO unless preserving your health against a threatening switch-in strictly dominates. Remember priority moves break normal speed ordering and non-KO Hyper Beam forces a recharge turn.
+3. Status & Clause Discipline: Against faster or bulky un-statused foes when no KO is available, spreading Paralysis (or Sleep when `sleep_clause_active=false`) creates massive long-term value. Never duplicate status into an already statused target or violate Sleep Clause / Freeze Clause.
+4. Respect Bayesian `/randbats` Threats: Before staying in or boosting, check `possible_unrevealed_moves` alongside `prob_sleep`, `prob_para`, `prob_explosion`, `prob_setup`, and `prob_freeze_ice`. Do not greedily set up in front of high `prob_sleep`/`prob_para`/`prob_explosion` unless you outspeed and KO or already hold Substitute/status protection.
+5. Defensive Pivoting & Endgame Discipline: Switch proactively when `opp_can_ko_me=true` and your active Pokémon is vital later while a bench teammate (`can_switch=true`) has `bench_is_safe_pivot=true` or favorable `type_matchup`. Avoid aimless back-and-forth switch loops across `recent_history` that concede free setup or recovery turns. Trade self-KO moves only for high-value threats or guaranteed momentum swings, and protect your remaining healthy sweepers in close endgames.
 
 ======================================================================
-4. STRICT OUTPUT SCHEMA & LEGALITY CONTRACT
+4. STRICT OUTPUT SCHEMA & REASONING-FIRST CONTRACT
 ======================================================================
-You MUST respond with valid structured output conforming to the response schema containing these two fields:
-- `action_id` (maps to `"action"` in conceptual JSON `{"action": "...", "reason": "..."}`): MUST be an EXACT string copy of one entry in `legal_action_ids` (e.g., `"move:<move_id>"` or `"switch:<species>"`). Never invent, abbreviate, reformat, or pick an unavailable move or fainted/active switch.
-- `reasoning` (maps to `"reason"` in conceptual JSON `{"action": "...", "reason": "..."}`): ONE concise, concrete tactical sentence referencing the decisive factor (such as KO margin, speed tier, status clause, type matchup, or `/randbats` unrevealed move risk)."""
+You MUST respond with valid structured output conforming to the schema in exact field order (`reasoning` FIRST, then `action_id`):
+1. `reasoning`: Write a concise tactical analysis FIRST (max 2-3 sentences) explicitly checking: (a) speed order (`my_effective_speed` vs `opp_effective_speed`), (b) expected damage/`ko_label` and incoming threat (`opp_can_ko_me`/Bayesian risks), and (c) status/clauses or bench switch safety (`bench_is_safe_pivot`).
+2. `action_id`: ONLY after completing `reasoning`, output an EXACT string copy of one entry in `legal_action_ids` (e.g., `"move:<move_id>"` or `"switch:<species>"`). Never invent, abbreviate, reformat, or pick an unavailable move or fainted/active switch."""
 
 _SYSTEM_INSTRUCTIONS: str = CACHE_FRIENDLY_SYSTEM_PROMPT
 
@@ -416,14 +547,38 @@ def _extract_cached_tokens(usage: Any) -> int:
 
 
 _DEFAULT_NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
+_DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+
+
+def _normalize_thinking_mode(thinking: bool | str | None) -> str:
+    """Normalize provider thinking control into 'default', 'enabled', 'disabled', or 'none'."""
+    if thinking is None:
+        return "default"
+    if isinstance(thinking, bool):
+        return "enabled" if thinking else "disabled"
+    norm = str(thinking).strip().lower()
+    if norm in {"", "default"}:
+        return "default"
+    if norm in {"true", "enabled", "on"}:
+        return "enabled"
+    if norm in {"false", "disabled", "off"}:
+        return "disabled"
+    if norm in {"none", "omit"}:
+        return "none"
+    raise ValueError(
+        f"Unsupported thinking mode '{thinking}'. Expected True, False, 'enabled', 'disabled', 'none', or None."
+    )
 
 
 def _resolve_model_and_settings(
     model_name: str | Model,
     *,
     cache_friendly: bool,
+    max_tokens: int | None = None,
+    thinking: bool | str | None = None,
 ) -> tuple[str | Model, ModelSettings | None]:
-    """Resolve provider prefixes (including NVIDIA NIM) into a PydanticAI model and settings."""
+    """Resolve provider prefixes and per-model settings into a PydanticAI model and ModelSettings."""
+    thinking_mode = _normalize_thinking_mode(thinking)
     if isinstance(model_name, str) and model_name.startswith("google-gla:gemma"):
         model_name = "google:" + model_name.removeprefix("google-gla:")
 
@@ -444,13 +599,20 @@ def _resolve_model_and_settings(
             nim_model_id,
             provider=OpenAIProvider(base_url=base_url, api_key=api_key),
         )
-        nim_settings = ModelSettings(
-            timeout=25.0,
-            max_tokens=256,
-            temperature=0.0,
-            extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+        resolved_max_tokens = (
+            int(max_tokens)
+            if max_tokens is not None
+            else (768 if thinking_mode == "enabled" else 384)
         )
-        return nim_model, nim_settings
+        resolved_timeout = 35.0 if thinking_mode == "enabled" else 30.0
+        settings_kwargs: dict[str, Any] = {
+            "timeout": resolved_timeout,
+            "max_tokens": resolved_max_tokens,
+            "temperature": 0.0,
+        }
+        if thinking_mode in {"default", "disabled"}:
+            settings_kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
+        return nim_model, ModelSettings(**settings_kwargs)
 
     if isinstance(model_name, str) and model_name.startswith("zai:"):
         zai_model_id = model_name.split(":", 1)[1].strip()
@@ -465,22 +627,68 @@ def _resolve_model_and_settings(
         from pydantic_ai.providers.zai import ZaiProvider
 
         zai_model = OpenAIChatModel(zai_model_id, provider=ZaiProvider(api_key=api_key))
-        zai_settings = ModelSettings(
-            timeout=25.0,
-            max_tokens=256,
-            temperature=0.0,
-            extra_body={"thinking": {"type": "disabled"}},
+        resolved_max_tokens = (
+            int(max_tokens)
+            if max_tokens is not None
+            else (768 if thinking_mode == "enabled" else 384)
         )
-        return zai_model, zai_settings
+        resolved_timeout = 35.0 if thinking_mode == "enabled" else 30.0
+        settings_kwargs = {
+            "timeout": resolved_timeout,
+            "max_tokens": resolved_max_tokens,
+            "temperature": 0.0,
+        }
+        if thinking_mode == "enabled":
+            settings_kwargs["extra_body"] = {"thinking": {"type": "enabled"}}
+        elif thinking_mode in {"default", "disabled"}:
+            settings_kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
+        return zai_model, ModelSettings(**settings_kwargs)
 
-    agent_settings = ModelSettings(cache={"messages": False}) if cache_friendly else None
-    return model_name, agent_settings
+    if isinstance(model_name, str) and model_name.startswith("openrouter:"):
+        or_model_id = model_name.split(":", 1)[1].strip()
+        if not or_model_id:
+            raise ValueError(
+                f"Invalid OpenRouter model specifier '{model_name}': expected 'openrouter:<model_id>'."
+            )
+        api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+        if not api_key:
+            raise ValueError("OPENROUTER_API_KEY must be set to use OpenRouter models.")
+        base_url = os.environ.get("OPENROUTER_BASE_URL", _DEFAULT_OPENROUTER_BASE_URL).strip()
+        from pydantic_ai.models.openai import OpenAIChatModel
+        from pydantic_ai.providers.openai import OpenAIProvider
+
+        or_model = OpenAIChatModel(
+            or_model_id,
+            provider=OpenAIProvider(base_url=base_url, api_key=api_key),
+        )
+        resolved_max_tokens = (
+            int(max_tokens)
+            if max_tokens is not None
+            else (768 if thinking_mode == "enabled" else 384)
+        )
+        return or_model, ModelSettings(
+            timeout=35.0 if thinking_mode == "enabled" else 30.0,
+            max_tokens=resolved_max_tokens,
+            temperature=0.0,
+        )
+
+    generic_settings: dict[str, Any] = {}
+    if cache_friendly:
+        generic_settings["cache"] = {"messages": False}
+    if max_tokens is not None:
+        generic_settings["max_tokens"] = int(max_tokens)
+    return model_name, ModelSettings(**generic_settings) if generic_settings else None
 
 
 class TurnDecision(BaseModel):
-    """Structured turn decision returned by the PydanticAI agent."""
+    """Structured turn decision returned by the PydanticAI agent (reasoning BEFORE action_id)."""
 
-    reasoning: str = Field(description="Brief 1-sentence justification for the chosen action.")
+    reasoning: str = Field(
+        description=(
+            "Concise tactical analysis (max 2-3 sentences) written BEFORE choosing action_id: "
+            "evaluate speed order, expected KO/damage, status/clauses, and switch safety."
+        )
+    )
     action_id: str = Field(description="Exact action ID from legal_action_ids.")
 
 
@@ -506,12 +714,16 @@ class LLMHarnessPlayer(HarnessPlayer):
         max_rpm: float | None = None,
         max_rate_limit_retries: int = 5,
         prompted_output: bool = False,
+        max_tokens: int | None = None,
+        thinking: bool | str | None = None,
         **kwargs: Any,
     ) -> None:
         if max_rpm is not None and max_rpm <= 0:
             raise ValueError(f"max_rpm must be > 0, got {max_rpm}")
         if max_rate_limit_retries < 0:
             raise ValueError(f"max_rate_limit_retries must be >= 0, got {max_rate_limit_retries}")
+        if max_tokens is not None and max_tokens <= 0:
+            raise ValueError(f"max_tokens must be > 0, got {max_tokens}")
 
         if isinstance(model_name, str) and model_name.startswith("google-gla:gemma"):
             model_name = "google:" + model_name.removeprefix("google-gla:")
@@ -524,6 +736,8 @@ class LLMHarnessPlayer(HarnessPlayer):
         self.max_rpm = float(max_rpm) if max_rpm is not None else None
         self.max_rate_limit_retries = int(max_rate_limit_retries)
         self.prompted_output = bool(prompted_output)
+        self.max_tokens = int(max_tokens) if max_tokens is not None else None
+        self.thinking = _normalize_thinking_mode(thinking)
         self._system_prompt = get_system_prompt(self.cache_friendly)
         self._rate_limiter: AsyncRateLimiter | None = (
             AsyncRateLimiter(self.max_rpm) if self.max_rpm is not None else None
@@ -544,6 +758,8 @@ class LLMHarnessPlayer(HarnessPlayer):
         resolved_model, agent_settings = _resolve_model_and_settings(
             model_name,
             cache_friendly=self.cache_friendly,
+            max_tokens=self.max_tokens,
+            thinking=thinking,
         )
         resolved_output_type: Any = PromptedOutput(TurnDecision) if self.prompted_output else TurnDecision
         self.agent: Agent[TurnDeps, TurnDecision] = Agent(
