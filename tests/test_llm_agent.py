@@ -871,3 +871,51 @@ class TestLLMHarnessPlayer(unittest.TestCase):
         self.assertEqual(agent.max_rpm, 18.0)
         assert agent._rate_limiter is not None
         self.assertAlmostEqual(agent._rate_limiter.min_interval, 60.0 / 18.0)
+
+        args_retries = benchmark.parse_args(
+            ["--model", "google:gemma-4-31b-it", "--llm-api-retries", "8"]
+        )
+        self.assertEqual(args_retries.llm_api_retries, 8)
+        with self.assertRaises(SystemExit):
+            benchmark.parse_args(["--model", "google:gemma-4-31b-it", "--llm-api-retries", "-1"])
+
+    def test_transient_503_exponential_backoff_and_gemma_prefix_normalization(self) -> None:
+        calls = 0
+
+        def fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+            nonlocal calls
+            calls += 1
+            if calls <= 2:
+                raise RuntimeError("503 UNAVAILABLE")
+            return _tool_response(info, "move:thunderbolt", "Recovered after 503 backoff.")
+
+        player = LLMHarnessPlayer(
+            agent_name="llm-503-backoff-test",
+            metrics_store=self.store,
+            model_name=FunctionModel(fn),
+            retry_wait_seconds=1.5,
+            api_retry_attempts=3,
+            start_listening=False,
+        )
+        self.addCleanup(player.close)
+
+        with (
+            patch("poke_harness.agents.llm_agent.time.sleep") as mock_sleep,
+            self.assertLogs("poke_harness.agents.llm_agent", level="WARNING"),
+        ):
+            order = player.choose_move(_make_battle(battle_tag="battle-503-exp", turn=1))
+
+        self.assertIsInstance(order, BattleOrder)
+        self.assertEqual(calls, 3)
+        self.assertEqual([c.args[0] for c in mock_sleep.call_args_list], [1.5, 3.0])
+        self.assertFalse(self._fetch_turns()[0][2])
+
+        with patch.dict("os.environ", {"GEMINI_API_KEY": "test-dummy-key"}):
+            gemma_player = LLMHarnessPlayer(
+                agent_name="gemma-prefix-test",
+                metrics_store=self.store,
+                model_name="google-gla:gemma-4-31b-it",
+                start_listening=False,
+            )
+            self.addCleanup(gemma_player.close)
+        self.assertEqual(gemma_player.model_name, "google:gemma-4-31b-it")

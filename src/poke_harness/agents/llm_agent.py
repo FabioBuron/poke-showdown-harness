@@ -447,6 +447,9 @@ class LLMHarnessPlayer(HarnessPlayer):
         if max_rate_limit_retries < 0:
             raise ValueError(f"max_rate_limit_retries must be >= 0, got {max_rate_limit_retries}")
 
+        if isinstance(model_name, str) and model_name.startswith("google-gla:gemma"):
+            model_name = "google:" + model_name.removeprefix("google-gla:")
+
         self.model_name = model_name
         self.retries = retries
         self.retry_wait_seconds = retry_wait_seconds
@@ -659,6 +662,7 @@ class LLMHarnessPlayer(HarnessPlayer):
                     )
                     break
                 if attempt + 1 < total_attempts:
+                    wait_s = min(30.0, self.retry_wait_seconds * (2 ** attempt))
                     logger.warning(
                         "LLM turn error for %s (turn %s, attempt %d/%d): %s: %s. "
                         "Waiting %.2fs before retrying.",
@@ -668,10 +672,10 @@ class LLMHarnessPlayer(HarnessPlayer):
                         total_attempts,
                         type(exc).__name__,
                         sanitized,
-                        self.retry_wait_seconds,
+                        wait_s,
                     )
-                    if self.retry_wait_seconds > 0:
-                        time.sleep(self.retry_wait_seconds)
+                    if wait_s > 0:
+                        time.sleep(wait_s)
                 else:
                     logger.warning(
                         "LLM turn error for %s (turn %s, attempt %d/%d): %s: %s. "

@@ -89,6 +89,7 @@ def build_agent(
     battle_format: str,
     server_configuration: ServerConfiguration,
     max_rpm: float | None = None,
+    llm_api_retries: int = 6,
     **kwargs: Any,
 ) -> HarnessPlayer:
     """Instantiate a HarnessPlayer from a model string."""
@@ -121,6 +122,8 @@ def build_agent(
         battle_format=battle_format,
         server_configuration=server_configuration,
         max_rpm=max_rpm,
+        api_retry_attempts=llm_api_retries,
+        max_rate_limit_retries=6,
         **kwargs,
     )
 
@@ -183,6 +186,7 @@ async def run_benchmark(
     port: str,
     battle_format: str = DEFAULT_BATTLE_FORMAT,
     llm_rpm: float | None = None,
+    llm_api_retries: int = 6,
     max_concurrent: int = 1,
 ) -> list[dict[str, Any]]:
     """Run N battles against the chosen opponent and return leaderboard rows."""
@@ -213,6 +217,7 @@ async def run_benchmark(
             account_configuration=agent_account,
             max_concurrent_battles=max_concurrent,
             max_rpm=llm_rpm,
+            llm_api_retries=llm_api_retries,
         )
         try:
             await agent.battle_against(opponent, n_battles=games)
@@ -293,6 +298,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional max requests per minute rate limit for LLM agents (default: unlimited).",
     )
     parser.add_argument(
+        "--llm-api-retries",
+        type=int,
+        default=6,
+        help="Retry attempts for transient non-429 LLM API errors (default: 6).",
+    )
+    parser.add_argument(
         "--max-concurrent",
         type=int,
         default=1,
@@ -307,6 +318,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.llm_rpm is not None and args.llm_rpm <= 0:
         parser.error("--llm-rpm must be > 0.")
+    if args.llm_api_retries < 0:
+        parser.error("--llm-api-retries must be >= 0.")
     if args.max_concurrent < 1:
         parser.error("--max-concurrent must be >= 1.")
     if not args.leaderboard_only and not args.model:
@@ -346,6 +359,7 @@ def main(argv: list[str] | None = None) -> None:
             db_path=args.db,
             port=args.port,
             llm_rpm=args.llm_rpm,
+            llm_api_retries=args.llm_api_retries,
             max_concurrent=args.max_concurrent,
         )
     )
