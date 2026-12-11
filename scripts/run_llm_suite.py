@@ -343,40 +343,28 @@ async def _cleanup_players(agent: LLMHarnessPlayer, opponent: Player) -> None:
                     pass
 
 
-async def run_tier_battles(
+def _accumulate_agent_usage(totals: dict[str, int], agent: LLMHarnessPlayer) -> None:
+    """Add an LLMHarnessPlayer's cumulative usage counters into a tier-session dict."""
+    usage = agent.get_usage_stats()
+    totals["input_tokens"] += int(usage["total_input_tokens"])
+    totals["output_tokens"] += int(usage["total_output_tokens"])
+    totals["cached_tokens"] += int(usage["total_cached_tokens"])
+    totals["llm_turns"] += int(usage["total_llm_turns"])
+    totals["cache_hit_turns"] += int(usage["cache_hit_turns"])
+    totals["rate_limit_429_count"] += int(usage["rate_limit_429_count"])
+    totals["rate_limit_fatal_count"] += int(usage["rate_limit_fatal_count"])
+
+
+def _build_battle_pair(
     *,
     entry: dict[str, Any],
-    tier: str,
-    missing_games: int,
-    target_games: int,
+    opponent_spec: str,
+    opponent_name: str,
     store: MetricsStore,
-    port: str,
-    battle_format: str = "gen1randombattle",
-    battle_timeout: float = 480.0,
-    max_consecutive_failures: int = 3,
-) -> dict[str, Any]:
-    """Play up to ``missing_games`` battles for ``entry`` in ``tier`` with fault isolation."""
-    opponent_spec = V1_OPPONENT_SPEC if tier == "v1" else V2_OPPONENT_SPEC
-    opponent_name = V1_OPPONENT_NAME if tier == "v1" else V2_OPPONENT_NAME
-
-    if missing_games <= 0:
-        return {
-            "status": "already_complete",
-            "games_played_now": 0,
-            "session_input_tokens": 0,
-            "session_output_tokens": 0,
-            "session_cached_tokens": 0,
-            "session_llm_turns": 0,
-            "session_cache_hit_turns": 0,
-            "rate_limit_429_count": 0,
-            "rate_limit_fatal_count": 0,
-            "error": None,
-        }
-
-    server_config = ServerConfiguration(
-        websocket_url=f"ws://127.0.0.1:{port}/showdown/websocket",
-        authentication_url=LocalhostServerConfiguration.authentication_url,
-    )
+    battle_format: str,
+    server_config: ServerConfiguration,
+) -> tuple[LLMHarnessPlayer, Player]:
+    """Instantiate a fresh (agent, opponent) Showdown player pair."""
     tag = uuid.uuid4().hex[:8]
     agent = LLMHarnessPlayer(
         agent_name=entry["id"],
@@ -402,16 +390,76 @@ async def run_tier_battles(
         server_configuration=server_config,
         account_configuration=AccountConfiguration(f"Op{tag}", None),
     )
+    return agent, opponent
 
-    games_played_now = 0
+
+async def run_tier_battles(
+    *,
+    entry: dict[str, Any],
+    tier: str,
+    missing_games: int,
+    target_games: int,
+    store: MetricsStore,
+    port: str,
+    battle_format: str = "gen1randombattle",
+    battle_timeout: float = 1200.0,
+    max_consecutive_failures: int = 3,
+) -> dict[str, Any]:
+    """Play up to ``target_games`` battles for ``entry`` in ``tier`` with fault isolation."""
+    opponent_spec = V1_OPPONENT_SPEC if tier == "v1" else V2_OPPONENT_SPEC
+    opponent_name = V1_OPPONENT_NAME if tier == "v1" else V2_OPPONENT_NAME
+
+    if missing_games <= 0:
+        return {
+            "status": "already_complete",
+            "games_played_now": 0,
+            "session_input_tokens": 0,
+            "session_output_tokens": 0,
+            "session_cached_tokens": 0,
+            "session_llm_turns": 0,
+            "session_cache_hit_turns": 0,
+            "rate_limit_429_count": 0,
+            "rate_limit_fatal_count": 0,
+            "error": None,
+        }
+
+    server_config = ServerConfiguration(
+        websocket_url=f"ws://127.0.0.1:{port}/showdown/websocket",
+        authentication_url=LocalhostServerConfiguration.authentication_url,
+    )
+    initial_battles = query_tier_stats(store, entry["id"], opponent_name)["total_battles"]
+    agent: LLMHarnessPlayer | None
+    opponent: Player | None
+    agent, opponent = _build_battle_pair(
+        entry=entry,
+        opponent_spec=opponent_spec,
+        opponent_name=opponent_name,
+        store=store,
+        battle_format=battle_format,
+        server_config=server_config,
+    )
+
+    totals = {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cached_tokens": 0,
+        "llm_turns": 0,
+        "cache_hit_turns": 0,
+        "rate_limit_429_count": 0,
+        "rate_limit_fatal_count": 0,
+    }
     consecutive_failures = 0
     abort_reason: str | None = None
+    attempts = 0
+    max_attempts = missing_games + max_consecutive_failures * 3
 
     try:
-        for game_idx in range(missing_games):
+        while attempts < max_attempts:
             current_stats = query_tier_stats(store, entry["id"], opponent_name)
             if current_stats["total_battles"] >= target_games:
                 break
+            attempts += 1
+            assert agent is not None and opponent is not None
 
             prev_battles = current_stats["total_battles"]
             prev_turns = agent.total_turns_played
@@ -425,10 +473,25 @@ async def run_tier_battles(
                 )
             except TimeoutError:
                 consecutive_failures += 1
-                abort_reason = f"Battle timeout after {battle_timeout:.0f}s in game {game_idx + 1}"
+                abort_reason = (
+                    f"Battle timeout after {battle_timeout:.0f}s "
+                    f"(attempt {attempts}, completed={prev_battles}/{target_games})"
+                )
                 logger.warning("[%s/%s] %s", entry["id"], tier, abort_reason)
+                _accumulate_agent_usage(totals, agent)
+                await _cleanup_players(agent, opponent)
+                agent = None
+                opponent = None
                 if consecutive_failures >= max_consecutive_failures:
                     break
+                agent, opponent = _build_battle_pair(
+                    entry=entry,
+                    opponent_spec=opponent_spec,
+                    opponent_name=opponent_name,
+                    store=store,
+                    battle_format=battle_format,
+                    server_config=server_config,
+                )
                 continue
             except Exception as exc:
                 consecutive_failures += 1
@@ -443,7 +506,6 @@ async def run_tier_battles(
             delta_turns = agent.total_turns_played - prev_turns
             delta_fallbacks = agent.total_fallbacks_count - prev_fallbacks
             delta_fatal_429 = agent.rate_limit_fatal_count - prev_fatal_429
-            games_played_now += max(0, delta_battles)
 
             fallback_storm = delta_turns >= 5 and (delta_fallbacks / delta_turns) >= 0.80
             if delta_battles <= 0 or delta_fatal_429 > 0 or fallback_storm:
@@ -458,11 +520,24 @@ async def run_tier_battles(
             else:
                 consecutive_failures = 0
                 abort_reason = None
+                done = after_stats["total_battles"]
+                if done >= target_games or done % 5 == 0:
+                    total_429 = totals["rate_limit_429_count"] + agent.rate_limit_429_count
+                    print(
+                        f"[{entry['id']}/{tier}] {done}/{target_games} | "
+                        f"WR={after_stats['win_rate'] * 100:.1f}% | "
+                        f"margin={after_stats['avg_margin']:+.2f} | "
+                        f"lat={after_stats['avg_latency_ms']:.0f}ms | "
+                        f"fb={after_stats['total_fallbacks']} | 429={total_429}",
+                        flush=True,
+                    )
     finally:
-        await _cleanup_players(agent, opponent)
+        if agent is not None and opponent is not None:
+            _accumulate_agent_usage(totals, agent)
+            await _cleanup_players(agent, opponent)
 
     final_stats = query_tier_stats(store, entry["id"], opponent_name)
-    usage = agent.get_usage_stats()
+    games_played_now = max(0, final_stats["total_battles"] - initial_battles)
     if final_stats["total_battles"] >= target_games:
         status = "complete"
     elif consecutive_failures >= max_consecutive_failures:
@@ -473,13 +548,13 @@ async def run_tier_battles(
     return {
         "status": status,
         "games_played_now": games_played_now,
-        "session_input_tokens": usage["total_input_tokens"],
-        "session_output_tokens": usage["total_output_tokens"],
-        "session_cached_tokens": usage["total_cached_tokens"],
-        "session_llm_turns": usage["total_llm_turns"],
-        "session_cache_hit_turns": usage["cache_hit_turns"],
-        "rate_limit_429_count": usage["rate_limit_429_count"],
-        "rate_limit_fatal_count": usage["rate_limit_fatal_count"],
+        "session_input_tokens": totals["input_tokens"],
+        "session_output_tokens": totals["output_tokens"],
+        "session_cached_tokens": totals["cached_tokens"],
+        "session_llm_turns": totals["llm_turns"],
+        "session_cache_hit_turns": totals["cache_hit_turns"],
+        "rate_limit_429_count": totals["rate_limit_429_count"],
+        "rate_limit_fatal_count": totals["rate_limit_fatal_count"],
         "error": abort_reason if status == "aborted" else None,
     }
 
@@ -981,7 +1056,7 @@ async def run_suite_async(
     leaderboard_out: str | Path = DEFAULT_LEADERBOARD_PATH,
     leaderboard_only: bool = False,
     skip_preflight: bool = False,
-    battle_timeout: float = 480.0,
+    battle_timeout: float = 1200.0,
     n_bootstrap: int = 1000,
     preflight_fn: Callable[[dict[str, Any]], tuple[bool, dict[str, Any]]] = run_preflight,
     tier_runner_fn: Callable[..., Any] = run_tier_battles,
@@ -1285,8 +1360,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--battle-timeout",
         type=float,
-        default=480.0,
-        help="Per-battle timeout in seconds (default: 480.0).",
+        default=1200.0,
+        help="Per-battle timeout in seconds (default: 1200.0).",
     )
 
     args = parser.parse_args(argv)
