@@ -83,6 +83,32 @@
       "notes": "NVIDIA Nemotron 3.5 Lightning 30B-A3B high-speed MoE with prefix cache support."
     },
     {
+      "id": "zai-glm-4.5-flash-h2",
+      "provider": "zai",
+      "model": "zai:glm-4.5-flash",
+      "rpm": 18,
+      "max_tokens": 384,
+      "thinking": "disabled",
+      "prompted_output": false,
+      "tier": "v2",
+      "games_per_tier": 50,
+      "enabled": false,
+      "notes": "Re-evaluación A/B Gen1-Bench v2 con harness gen1-bench-2.0 (preserva baseline gen1-bench-1.0)."
+    },
+    {
+      "id": "nim-nemotron-3.5-super-120b-h2",
+      "provider": "nvidia",
+      "model": "nvidia:nvidia/nemotron-3.5-super-vl-120b-a12b",
+      "rpm": 16,
+      "max_tokens": 512,
+      "thinking": "disabled",
+      "prompted_output": false,
+      "tier": "v2",
+      "games_per_tier": 50,
+      "enabled": false,
+      "notes": "Re-evaluación A/B Gen1-Bench v2 con harness gen1-bench-2.0 (preserva baseline gen1-bench-1.0; RPM 16 para ejecución paralela segura bajo 40 RPM)."
+    },
+    {
       "id": "frontier-template-claude-sonnet",
       "provider": "anthropic",
       "model": "anthropic:claude-sonnet-4-5",

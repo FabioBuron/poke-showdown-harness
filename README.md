@@ -2,37 +2,64 @@
 
 **Benchmark competitivo reproducible de Generación 1 (`gen1randombattle`) sobre Pokémon Showdown + cliente oficial para ladder y retos humanos.**
 
-> **Tesis central:** Un Transformer neuronal especializado de solo **`107,336` parámetros (`442 KB`)** — [`models/nn_v5_tiny.pt`](models/nn_v5_tiny.pt) — alcanza **`1779.4 Elo`** en torneo Bradley-Terry (`2.5–3.1 ms/turno` en CPU local, `0` fallbacks) y derrota con un **`94–96 %` (`95 %` acumulado, `95/100`)** a LLMs fronterizos de cientos de miles de millones de parámetros bajo **paridad estricto Fair Play**, siendo además **`~1,000–2,000×` más rápido** y **gratis en inferencia local**.
+> **Tesis central:** Un Transformer neuronal especializado de solo **`107,336` parámetros (`442 KB`)** — [`models/nn_v5_tiny.pt`](models/nn_v5_tiny.pt) — alcanza **`1779.4 Elo`** en el torneo RL base (`1792.0 Elo` en el ranking unificado actual con LLMs; `2.5–3.1 ms/turno` en CPU local, `0` fallbacks) y derrota con un **`90–96 %`** (`95 %` acumulado en `gen1-bench-1.0`, **`90–94 %`** incluso frente a LLMs con *thinking* y harness determinista `gen1-bench-2.0`) a modelos de decenas o cientos de miles de millones de parámetros bajo **paridad estricta Fair Play**, siendo además **`~1,000–5,000×` más rápido** y **gratis en inferencia local**.
 
 ---
 
 ## Leaderboard Oficial (`Gen1-Bench v1` y `Gen1-Bench v2`)
 
-Consulta siempre los resultados completos y el ranking Elo Bradley-Terry unificado (`heuristic = 1500.0`) en:
+Consulta siempre los resultados completos y el ranking Elo Bradley-Terry unificado (`17` agentes, ancla `heuristic = 1500.0`) en:
 - **[`docs/llm_leaderboard.md`](docs/llm_leaderboard.md)** — Leaderboard Global Elo unificado + tablas completas de `v1` y `v2`
 - **[`benchmarks/protocol.md`](benchmarks/protocol.md)** — Protocolo oficial (`50` partidas por tier, promoción automática `>= 50 %`, garantías Fair Play `gen1-bench-2.0`)
 
+### Resumen Elo Unificado (Top RL vs LLMs evaluados)
+
+| Rank | Agente | Tipo | Elo Unificado | IC 95% | `v1` WR | `v2` WR |
+| ---: | --- | --- | ---: | --- | ---: | ---: |
+| 1 | **`nn:nn_v5_tiny.pt`** | RL v5 (107k) | **1792.0** | `[1764.8, 1823.6]` | — | — |
+| 8 | **`nim-minimax-m3.1-flash`** | LLM (`nvidia`, `thinking: enabled`) | **1529.3** | `[1458.1, 1599.2]` | **62.0%** (`31/50`) | **10.0%** (`5/50`) |
+| 9 | `heuristic` | Heurística (Ancla) | **1500.0** | `[1500.0, 1500.0]` | — | — |
+| 10 | `zai-glm-4.5-flash` | LLM (`zai`, `v1 + v2 h1.0`) | **1446.8** | `[1359.3, 1516.8]` | **50.0%** (`25/50`) | **4.0%** (`2/50`) |
+| 11 | `nim-nemotron-3-ultra-550b` | LLM (`nvidia`) | **1444.5** | `[1337.8, 1541.5]` | **42.0%** (`21/50`) | — |
+| 12 | `nim-laguna-xs-2.1` | LLM (`nvidia`) | **1401.1** | `[1302.2, 1500.0]` | **36.0%** (`18/50`) | — |
+| 13 | `zai-glm-4.5-flash-h2` | LLM (`zai`, `v2 h2.0`) | **1377.3** | `[1140.1, 1508.7]` | — | **8.0%** (`4/50`) |
+| 14 | `nim-nemotron-3.5-lightning-30b` | LLM (`nvidia`) | **1337.8** | `[1216.2, 1430.3]` | **28.0%** (`14/50`) | — |
+| 15 | `nim-nemotron-3.5-super-120b` | LLM (`nvidia`, `v1 + v2 h1.0`) | **1335.3** | `[1227.1, 1420.5]` | **28.0%** (`14/50`) | **6.0%** (`3/50`) |
+| 16 | `nim-nemotron-3.5-super-120b-h2` | LLM (`nvidia`, `v2 h2.0`) | **1327.0** | `[876.0, 1477.6]` | — | **6.0%** (`3/50`) |
+
 ### `Gen1-Bench v1` — Standard Tier (`50` partidas vs `heuristic`, 1500.0 Elo)
 
-Nivel obligatorio para todo LLM: mide lectura básica de tabla de tipos Gen 1, cláusulas, gestión de estado y cambios frente a `SimpleHeuristicsPlayer`. Quien alcance **`>= 50.0 %`** promociona automáticamente a `v2`.
+Nivel obligatorio para todo LLM bajo `gen1-bench-2.0`: mide lectura táctica Gen 1, cláusulas, cálculo de daño y cambios frente a `SimpleHeuristicsPlayer`. Quien alcance **`>= 50.0 %`** promociona automáticamente a `v2`.
 
-| Modelo ID | Proveedor | Thinking | Victorias | Win Rate | Margen | Latencia ms/turno | Estado |
-| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
-| `nim-nemotron-3.5-super-120b` | `nvidia` | `disabled` | 0/0 | *En ejecución nocturna* | — | — | Pendiente |
-| `zai-glm-4.5-flash` | `zai` | `disabled` | 0/0 | *En ejecución nocturna* | — | — | Pendiente |
-| `nim-nemotron-3-ultra-550b` | `nvidia` | `disabled` | 0/0 | *En ejecución nocturna* | — | — | Pendiente |
-| `nim-minimax-m3.1-flash` | `nvidia` | `enabled` | 0/0 | *En ejecución nocturna* | — | — | Pendiente |
-| `nim-laguna-xs-2.1` | `nvidia` | `none` | 0/0 | *En ejecución nocturna* | — | — | Pendiente |
-| `nim-nemotron-3.5-lightning-30b` | `nvidia` | `disabled` | 0/0 | *En ejecución nocturna* | — | — | Pendiente |
+| Modelo ID | Proveedor | Thinking | Victorias | Win Rate | Margen | Latencia ms/turno | Fallbacks | Cache Hit | Estado |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `nim-minimax-m3.1-flash` | `nvidia` | `enabled` | 31/50 | **62.0%** | +0.76 | 13807.6 | 0 (0.00%) | 58.2% | Promocionado (`>= 50%`) |
+| `zai-glm-4.5-flash` | `zai` | `disabled` | 25/50 | **50.0%** | -0.24 | 11649.0 | 0 (0.00%) | 62.0% | Promocionado (`>= 50%`) |
+| `nim-nemotron-3-ultra-550b` | `nvidia` | `disabled` | 21/50 | **42.0%** | -0.66 | 11804.1 | 0 (0.00%) | 0.3% | No promocionado (`< 50%`) |
+| `nim-laguna-xs-2.1` | `nvidia` | `none` | 18/50 | **36.0%** | -0.72 | 2718.4 | 0 (0.00%) | 59.0% | No promocionado (`< 50%`) |
+| `nim-nemotron-3.5-super-120b` | `nvidia` | `disabled` | 14/50 | **28.0%** | -0.92 | 8669.0 | 0 (0.00%) | 0.1% | Evaluado (`< 50%`) |
+| `nim-nemotron-3.5-lightning-30b` | `nvidia` | `disabled` | 14/50 | **28.0%** | -1.38 | 4104.6 | 0 (0.00%) | 25.3% | No promocionado (`< 50%`) |
 
-### `Gen1-Bench v2` — Frontier / Hard Tier (`50` partidas vs `nn:models/nn_v5_tiny.pt`, 1779.4 Elo)
+### `Gen1-Bench v2` — Frontier / Hard Tier (`50` partidas vs `nn:models/nn_v5_tiny.pt`)
 
 Prueba de fuego contra el campeón RL `nn_v5_tiny.pt` (`107k` params, `442 KB`).
 
-| Modelo ID | Proveedor | Thinking | Victorias | Win Rate | Margen | Latencia ms/turno | Fallbacks | Notas |
-| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| `nim-nemotron-3.5-super-120b` | `nvidia` | `disabled` | 3/50 | **6.0%** | -3.12 | 2331.1 | 0 (0.00%) | Baseline `gen1-bench-1.0` |
-| `zai-glm-4.5-flash` | `zai` | `disabled` | 2/50 | **4.0%** | -3.06 | 5052.8 | 0 (0.00%) | Baseline `gen1-bench-1.0` |
+| Modelo ID | Proveedor | Thinking | Victorias | Win Rate | Margen | Latencia ms/turno | Fallbacks | Cache Hit | Notas |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `nim-minimax-m3.1-flash` | `nvidia` | `enabled` | 5/50 | **10.0%** | -2.38 | 13326.0 | 0 (0.00%) | 53.2% | Promocionado `v1`, `gen1-bench-2.0` |
+| `zai-glm-4.5-flash-h2` | `zai` | `disabled` | 4/50 | **8.0%** | -2.66 | 8539.6 | 1 (0.06%) | 61.2% | Re-evaluación A/B `gen1-bench-2.0` |
+| `nim-nemotron-3.5-super-120b` | `nvidia` | `disabled` | 3/50 | **6.0%** | -3.12 | 2331.1 | 0 (0.00%) | n/d | Baseline `gen1-bench-1.0` |
+| `nim-nemotron-3.5-super-120b-h2` | `nvidia` | `disabled` | 3/50 | **6.0%** | -3.26 | 9532.4 | 0 (0.00%) | 0.0% | Re-evaluación A/B `gen1-bench-2.0` |
+| `zai-glm-4.5-flash` | `zai` | `disabled` | 2/50 | **4.0%** | -3.06 | 5052.8 | 0 (0.00%) | n/d | Baseline `gen1-bench-1.0` |
+
+### Comparativa A/B en `Gen1-Bench v2` (`gen1-bench-1.0` vs `gen1-bench-2.0`)
+
+Impacto directo de dotar al harness LLM de la calculadora determinista Gen 1, historial, cláusulas y amenazas Bayesianas (`gen1-bench-2.0`) manteniendo intactos los registros históricos de `gen1-bench-1.0`:
+
+| Modelo | Harness `gen1-bench-1.0` (`v2`) | Harness `gen1-bench-2.0` (`-h2 v2`) | Delta WR | Delta Margen | Fallbacks (`h1.0 → h2.0`) | Cache Hit (`h2.0`) |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| `zai-glm-4.5-flash` | `2/50` (**4.0%**, `-3.06`, `5052.8 ms`) | `4/50` (**8.0%**, `-2.66`, `8539.6 ms`) | **+4.0 pp** | **+0.40** | `0 (0.00%) → 1 (0.06%)` | **61.2%** |
+| `nim-nemotron-3.5-super-120b` | `3/50` (**6.0%**, `-3.12`, `2331.1 ms`) | `3/50` (**6.0%**, `-3.26`, `9532.4 ms`) | **0.0 pp** | -0.14 | `0 (0.00%) → 0 (0.00%)` | `0.05%` |
 
 > **Paridad Fair Play (`gen1-bench-2.0`):** Todos los LLMs evaluados reciben **exclusivamente información pública**, sin acceso alguno a `opp_battle` ni sets ocultos, pero con paridad informativa frente a `nn_v5_tiny.pt`: razonamiento previo (`reasoning -> action_id`), calculador de daño esperado Gen 1 (`%` HP, `OHKO`/`2HKO`, multiplicador de tipo, crítico `BaseSpeed / 512`), velocidades efectivas (`0.25x` parálisis), historial corto de 4 turnos + cláusulas (`sleep_clause_active`, `freeze_clause_active`, `opp_must_recharge`), pool oficial `/randbats` con probabilidades Bayesianas de amenaza y métricas de cambio seguro en banca (`bench_is_safe_pivot`), sobre un prefijo estático cacheable de **`2,904` tokens**.
 
