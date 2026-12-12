@@ -1,4 +1,4 @@
-# Protocolo Oficial de Benchmark: Gen1-Bench v1 y Gen1-Bench v2
+# Protocolo Oficial PokeBench (`v1` y `v2`)
 
 **Versión del harness:** `gen1-bench-2.0`  
 **Formato oficial:** `gen1randombattle` (Pokémon Showdown local en `127.0.0.1:8001`)  
@@ -6,23 +6,24 @@
 
 ---
 
-## 1. Arquitectura en Dos Niveles (50 Partidas Estándar)
+## 1. Arquitectura en Dos Niveles (`50` Partidas Estándar)
 
-Para evaluar modelos lingüísticos de forma justa, reproducible y con señal estadística suficiente frente a costes de API acotados, **Gen1-Bench** fija un estándar uniforme de **`50` partidas** en ambos niveles:
+Para evaluar modelos lingüísticos de forma justa, reproducible y con señal estadística suficiente frente a costes de API acotados, **PokeBench** fija un estándar uniforme de **`50` partidas** en ambos niveles:
 
-### `Gen1-Bench v1` — Standard Tier (`50` partidas vs `heuristic`)
+### `PokeBench v1` — Standard Tier (`50` partidas vs `heuristic`)
 - **Rival:** `SimpleHeuristicsPlayer` (`heuristic`, ancla fija **`1500.0 Elo`**).
 - **Alcance:** Obligatorio para **todos** los LLMs de la suite.
 - **Propósito:**
   1. Anclar de forma directa y comparable cada LLM sobre la escala Elo unificada Bradley-Terry (`heuristic = 1500.0`).
   2. Discriminar con alta resolución entre modelos gratuitos, generalistas y de razonamiento antes de enfrentarlos a agentes neuronales superhumanos.
 
-### `Gen1-Bench v2` — Frontier / Hard Tier (`50` partidas vs `nn:models/nn_v5_tiny.pt`)
-- **Rival:** [`models/nn_v5_tiny.pt`](../models/nn_v5_tiny.pt) (`EntityTransformerNet` v5 `351`-dim, `107,336` parámetros, `442 KB` en disco, **`1779.4 Elo`**, **`2.5–3.1 ms/turno`** en CPU).
+### `PokeBench v2` — Hard Tier (`50` partidas vs `PokeBench-Ref`)
+- **Rival:** **`PokeBench-Ref`** ([`models/nn_v5_tiny.pt`](../models/nn_v5_tiny.pt), `107k params · 442 KB`, **`~3.0 ms/turno`** en CPU local, agente calibrador de techo).
 - **Criterio de acceso (`tier: "auto"` vs `tier: "both"`):**
   1. **Modelos frontera declarados explícitamente:** configurados con `"tier": "both"` (o `--tier v2` / `--tier both`).
-  2. **Promoción automática desde `v1`:** cualquier modelo configurado con `"tier": "auto"` que alcance **`>= 50.0 %` de win rate (`>= 25/50` victorias) en `Gen1-Bench v1`** promociona automáticamente a disputar **`50` partidas en `Gen1-Bench v2`**.
-  3. **Integridad histórica:** las evaluaciones `v2` ya completadas previamente en [`data/benchmark.duckdb`](../data/benchmark.duckdb) (por ejemplo, `nim-nemotron-3.5-super-120b` y `zai-glm-4.5-flash` en `gen1-bench-1.0`) se conservan intactas y el runner reanudable no repite partidas ya jugadas.
+  2. **Promoción automática desde `v1`:** cualquier modelo configurado con `"tier": "auto"` que alcance **`>= 50.0 %` de win rate (`>= 25/50` victorias) en `PokeBench v1`** promociona automáticamente a disputar **`50` partidas en `PokeBench v2`**.
+  3. **Higiene y trazabilidad:** las evaluaciones históricas `gen1-bench-1.0` permanecen archivadas intactas en [`data/benchmark.duckdb`](../data/benchmark.duckdb), pero el leaderboard oficial de **PokeBench** (`docs/llm_leaderboard.md`) solo computa e incluye evaluaciones limpias bajo `gen1-bench-2.0` (consolidadas mediante `v1_db_agent_id` / `v2_db_agent_id` sin duplicar modelos).
+  4. **Normalización de costes:** los tokens medidos en `benchmark.duckdb` y la telemetría de caché se valoran con tarifas públicas estándar declaradas en [`benchmarks/pricing.json`](pricing.json) (`$0.00` en inferencia local para `PokeBench-Ref`).
 
 ---
 

@@ -47,6 +47,7 @@ except ImportError:  # pragma: no cover
 logger = logging.getLogger(__name__)
 
 DEFAULT_SUITE_PATH = _REPO_ROOT / "benchmarks" / "llm_suite.json"
+DEFAULT_PRICING_PATH = _REPO_ROOT / "benchmarks" / "pricing.json"
 DEFAULT_DB_PATH = _REPO_ROOT / "data" / "benchmark.duckdb"
 DEFAULT_ELO_BASE_PATH = _REPO_ROOT / "data" / "elo_tournament_v5_final.json"
 DEFAULT_REPORT_PATH = _REPO_ROOT / "data" / "llm_suite_report.json"
@@ -56,6 +57,8 @@ V1_OPPONENT_SPEC = "heuristic"
 V1_OPPONENT_NAME = "heuristic"
 V2_OPPONENT_SPEC = str(_REPO_ROOT / "models" / "nn_v5_tiny.pt")
 V2_OPPONENT_NAME = "nn:nn_v5_tiny.pt"
+REF_AGENT_DISPLAY_NAME = "PokeBench-Ref"
+OFFICIAL_CALIBRATION_AGENTS = frozenset({V2_OPPONENT_NAME, V1_OPPONENT_NAME, "random"})
 
 _NON_LLM_EXACT_NAMES = frozenset({"random", "heuristic"})
 _NON_LLM_PREFIXES = ("nn:", "nn_")
@@ -63,6 +66,116 @@ _NON_LLM_PREFIXES = ("nn:", "nn_")
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def load_pricing_config(pricing_path: str | Path | None) -> dict[str, dict[str, Any]]:
+    """Load public standard API pricing rates keyed by model id."""
+    if pricing_path is None:
+        return {}
+    path = Path(pricing_path)
+    if not path.is_file():
+        return {}
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    models = raw.get("models") if isinstance(raw, dict) else None
+    if not isinstance(models, dict):
+        return {}
+    return {str(k): dict(v) for k, v in models.items() if isinstance(v, dict)}
+
+
+def compute_api_cost_per_100_games(
+    *,
+    total_battles: int,
+    total_input_tokens: int,
+    total_output_tokens: int,
+    cache_hit_ratio: float | None,
+    pricing_entry: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Estimate commercial API USD cost (total and normalized per 100 games)."""
+    ratio = max(0.0, min(1.0, float(cache_hit_ratio))) if cache_hit_ratio is not None else 0.0
+    est_cached = int(round(max(0, total_input_tokens) * ratio))
+    est_uncached = max(0, max(0, total_input_tokens) - est_cached)
+    if pricing_entry is None:
+        return {
+            "estimated_cached_input_tokens": est_cached,
+            "estimated_uncached_input_tokens": est_uncached,
+            "total_cost_usd": None,
+            "cost_per_100_games_usd": None,
+        }
+
+    in_rate = float(pricing_entry.get("input_per_1m_usd", 0.0) or 0.0)
+    ca_rate = float(pricing_entry.get("cached_input_per_1m_usd", in_rate) or 0.0)
+    out_rate = float(pricing_entry.get("output_per_1m_usd", 0.0) or 0.0)
+    total_cost = (
+        (est_uncached / 1_000_000.0) * in_rate
+        + (est_cached / 1_000_000.0) * ca_rate
+        + (max(0, total_output_tokens) / 1_000_000.0) * out_rate
+    )
+    per_100 = (total_cost * (100.0 / total_battles)) if total_battles > 0 else None
+    return {
+        "estimated_cached_input_tokens": est_cached,
+        "estimated_uncached_input_tokens": est_uncached,
+        "total_cost_usd": round(float(total_cost), 6),
+        "cost_per_100_games_usd": round(float(per_100), 4) if per_100 is not None else None,
+    }
+
+
+def _tier_db_agent_id(entry: dict[str, Any] | None, tier: str, fallback_id: str = "") -> str:
+    """Resolve the DuckDB ``agent_name`` holding official clean records for a tier."""
+    if not entry:
+        return fallback_id
+    key = "v1_db_agent_id" if tier == "v1" else "v2_db_agent_id"
+    mapped = entry.get(key)
+    return str(mapped).strip() if mapped else str(entry["id"])
+
+
+def _alias_db_agent_ids(suite_entries: list[dict[str, Any]]) -> set[str]:
+    """Collect remapped historical/variant DB agent ids merged into canonical suite entries."""
+    aliases: set[str] = set()
+    for entry in suite_entries:
+        canonical = str(entry["id"])
+        for key in ("v1_db_agent_id", "v2_db_agent_id"):
+            mapped = entry.get(key)
+            if mapped and str(mapped).strip() != canonical:
+                aliases.add(str(mapped).strip())
+    return aliases
+
+
+def _is_excluded_db_agent(name: str, alias_ids: set[str]) -> bool:
+    """Exclude legacy `-h2` staging duplicates so each canonical model appears once."""
+    return name in alias_ids or name.endswith("-h2")
+
+
+def _resolve_tier_telemetry(
+    runtime_telemetry: dict[str, dict[str, dict[str, Any]]] | None,
+    agent_id: str,
+    db_agent_id: str,
+    tier: str,
+) -> dict[str, Any]:
+    """Return runtime cache/429 telemetry for a canonical entry or its mapped DB id."""
+    if not runtime_telemetry:
+        return {}
+    direct = (runtime_telemetry.get(agent_id) or {}).get(tier)
+    if isinstance(direct, dict) and direct:
+        return direct
+    if db_agent_id and db_agent_id != agent_id:
+        aliased = (runtime_telemetry.get(db_agent_id) or {}).get(tier)
+        if isinstance(aliased, dict):
+            return aliased
+    return {}
+
+
+def _combined_cache_ratio(
+    tele_v1: dict[str, Any],
+    tele_v2: dict[str, Any],
+) -> float | None:
+    """Compute weighted cache hit ratio across available v1 and v2 session telemetry."""
+    sess_in = 0
+    sess_ca = 0
+    for t in (tele_v1, tele_v2):
+        if isinstance(t, dict) and (t.get("input_tokens") or 0) > 0:
+            sess_in += int(t.get("input_tokens", 0) or 0)
+            sess_ca += int(t.get("cached_tokens", 0) or 0)
+    return float(sess_ca / sess_in) if sess_in > 0 else None
 
 
 def load_suite_config(
@@ -97,11 +210,15 @@ def load_suite_config(
         tier = str(item.get("tier", "auto")).strip().lower()
         if tier not in {"v1", "v2", "both", "auto"}:
             raise ValueError(f"Invalid tier {tier!r} for model {model_id!r}")
+        v1_db = str(item["v1_db_agent_id"]).strip() if item.get("v1_db_agent_id") else None
+        v2_db = str(item["v2_db_agent_id"]).strip() if item.get("v2_db_agent_id") else None
         normalized_entries.append(
             {
                 "id": model_id,
                 "provider": str(item.get("provider", "custom")).strip(),
                 "model": str(item["model"]).strip(),
+                "v1_db_agent_id": v1_db,
+                "v2_db_agent_id": v2_db,
                 "rpm": float(item["rpm"]) if item.get("rpm") is not None else None,
                 "max_tokens": (
                     int(item["max_tokens"]) if item.get("max_tokens") is not None else None
@@ -192,12 +309,30 @@ def query_tier_stats(
     }
 
 
+def query_ref_latency_ms(store: MetricsStore) -> float:
+    """Query average CPU inference latency (ms/turn) for PokeBench-Ref (nn_v5_tiny)."""
+    conn = store._require_conn()
+    row = conn.execute(
+        """
+        SELECT AVG(latency_ms)
+        FROM turns
+        WHERE agent_name IN ('nn_v5_tiny', 'nn:nn_v5_tiny.pt')
+        """
+    ).fetchone()
+    if row and row[0] is not None:
+        return float(row[0])
+    return 3.0
+
+
 def list_llm_agents_in_db(
     store: MetricsStore,
     suite_ids: set[str],
+    *,
+    excluded_ids: set[str] | None = None,
 ) -> list[str]:
-    """Return sorted distinct LLM agent names with Gen1-Bench v1 or v2 records in DuckDB."""
+    """Return sorted distinct canonical LLM agent names with PokeBench v1 or v2 records."""
     conn = store._require_conn()
+    aliases = excluded_ids or set()
     rows = conn.execute(
         """
         SELECT DISTINCT agent_name
@@ -210,6 +345,8 @@ def list_llm_agents_in_db(
     agents: list[str] = []
     for (name,) in rows:
         name_str = str(name)
+        if _is_excluded_db_agent(name_str, aliases):
+            continue
         if name_str in suite_ids or (
             name_str not in _NON_LLM_EXACT_NAMES
             and not name_str.startswith(_NON_LLM_PREFIXES)
@@ -363,11 +500,12 @@ def _build_battle_pair(
     store: MetricsStore,
     battle_format: str,
     server_config: ServerConfiguration,
+    agent_name_override: str | None = None,
 ) -> tuple[LLMHarnessPlayer, Player]:
     """Instantiate a fresh (agent, opponent) Showdown player pair."""
     tag = uuid.uuid4().hex[:8]
     agent = LLMHarnessPlayer(
-        agent_name=entry["id"],
+        agent_name=agent_name_override or entry["id"],
         metrics_store=store,
         model_name=entry["model"],
         opponent_name=opponent_name,
@@ -427,7 +565,8 @@ async def run_tier_battles(
         websocket_url=f"ws://127.0.0.1:{port}/showdown/websocket",
         authentication_url=LocalhostServerConfiguration.authentication_url,
     )
-    initial_battles = query_tier_stats(store, entry["id"], opponent_name)["total_battles"]
+    db_agent_id = _tier_db_agent_id(entry, tier, fallback_id=entry["id"])
+    initial_battles = query_tier_stats(store, db_agent_id, opponent_name)["total_battles"]
     agent: LLMHarnessPlayer | None
     opponent: Player | None
     agent, opponent = _build_battle_pair(
@@ -437,6 +576,7 @@ async def run_tier_battles(
         store=store,
         battle_format=battle_format,
         server_config=server_config,
+        agent_name_override=db_agent_id,
     )
 
     totals = {
@@ -455,7 +595,7 @@ async def run_tier_battles(
 
     try:
         while attempts < max_attempts:
-            current_stats = query_tier_stats(store, entry["id"], opponent_name)
+            current_stats = query_tier_stats(store, db_agent_id, opponent_name)
             if current_stats["total_battles"] >= target_games:
                 break
             attempts += 1
@@ -491,6 +631,7 @@ async def run_tier_battles(
                     store=store,
                     battle_format=battle_format,
                     server_config=server_config,
+                    agent_name_override=db_agent_id,
                 )
                 continue
             except Exception as exc:
@@ -501,7 +642,7 @@ async def run_tier_battles(
                     break
                 continue
 
-            after_stats = query_tier_stats(store, entry["id"], opponent_name)
+            after_stats = query_tier_stats(store, db_agent_id, opponent_name)
             delta_battles = after_stats["total_battles"] - prev_battles
             delta_turns = agent.total_turns_played - prev_turns
             delta_fallbacks = agent.total_fallbacks_count - prev_fallbacks
@@ -536,7 +677,7 @@ async def run_tier_battles(
             _accumulate_agent_usage(totals, agent)
             await _cleanup_players(agent, opponent)
 
-    final_stats = query_tier_stats(store, entry["id"], opponent_name)
+    final_stats = query_tier_stats(store, db_agent_id, opponent_name)
     games_played_now = max(0, final_stats["total_battles"] - initial_battles)
     if final_stats["total_battles"] >= target_games:
         status = "complete"
@@ -653,9 +794,11 @@ def compute_unified_elo(
     store: MetricsStore,
     elo_base_path: str | Path,
     suite_entries: list[dict[str, Any]],
+    runtime_telemetry: dict[str, dict[str, dict[str, Any]]] | None = None,
+    pricing_models: dict[str, dict[str, Any]] | None = None,
     n_bootstrap: int = 1000,
 ) -> list[dict[str, Any]]:
-    """Compute unified Bradley-Terry Elo across RL baselines and DuckDB LLM results."""
+    """Compute unified Bradley-Terry Elo across official calibration baselines and clean LLMs."""
     base_data = json.loads(Path(elo_base_path).read_text(encoding="utf-8"))
     pairwise = base_data["pairwise"]
     base_agents: list[str] = list(pairwise["agents"])
@@ -669,18 +812,33 @@ def compute_unified_elo(
     tiny_idx = base_agents.index(V2_OPPONENT_NAME)
 
     suite_by_id = {e["id"]: e for e in suite_entries}
-    llm_candidates = sorted(
-        set(suite_by_id) | set(list_llm_agents_in_db(store, set(suite_by_id)))
-    )
+    alias_ids = _alias_db_agent_ids(suite_entries)
+    llm_candidates = [
+        name
+        for name in sorted(
+            set(suite_by_id)
+            | set(list_llm_agents_in_db(store, set(suite_by_id), excluded_ids=alias_ids))
+        )
+        if not _is_excluded_db_agent(name, alias_ids)
+    ]
 
     llm_records: dict[str, dict[str, Any]] = {}
     active_llms: list[str] = []
     for agent_id in llm_candidates:
-        v1 = query_tier_stats(store, agent_id, V1_OPPONENT_NAME)
-        v2 = query_tier_stats(store, agent_id, V2_OPPONENT_NAME)
+        entry = suite_by_id.get(agent_id)
+        v1_db_id = _tier_db_agent_id(entry, "v1", fallback_id=agent_id)
+        v2_db_id = _tier_db_agent_id(entry, "v2", fallback_id=agent_id)
+        v1 = query_tier_stats(store, v1_db_id, V1_OPPONENT_NAME)
+        v2 = query_tier_stats(store, v2_db_id, V2_OPPONENT_NAME)
         total_g = v1["total_battles"] + v2["total_battles"]
         if total_g > 0:
-            llm_records[agent_id] = {"v1": v1, "v2": v2, "total_games": total_g}
+            llm_records[agent_id] = {
+                "v1": v1,
+                "v2": v2,
+                "v1_db_id": v1_db_id,
+                "v2_db_id": v2_db_id,
+                "total_games": total_g,
+            }
             active_llms.append(agent_id)
 
     all_agents = base_agents + active_llms
@@ -728,43 +886,121 @@ def compute_unified_elo(
         prior_win=0.25,
     )
 
+    ref_latency_ms = query_ref_latency_ms(store)
+    pricing_map = pricing_models or {}
     rows: list[dict[str, Any]] = []
     for idx, name in enumerate(all_agents):
         if idx < n_base:
+            if name not in OFFICIAL_CALIBRATION_AGENTS:
+                continue
             base_r = base_rankings_by_name.get(name, {})
-            if name == "heuristic":
-                kind = "Heurística (Ancla)"
-            elif name == "random":
-                kind = "Aleatorio"
-            elif name == "nn:nn_v5_tiny.pt":
-                kind = "RL v5 (107k)"
+            if name == V2_OPPONENT_NAME:
+                display_name = REF_AGENT_DISPLAY_NAME
+                kind = "Calibration Agent (107k · 442 KB)"
+                pricing_entry = pricing_map.get(REF_AGENT_DISPLAY_NAME) or pricing_map.get(name)
+                cost_info = compute_api_cost_per_100_games(
+                    total_battles=100,
+                    total_input_tokens=0,
+                    total_output_tokens=0,
+                    cache_hit_ratio=None,
+                    pricing_entry=pricing_entry or {"input_per_1m_usd": 0.0, "cached_input_per_1m_usd": 0.0, "output_per_1m_usd": 0.0},
+                )
+                rows.append(
+                    {
+                        "agent": display_name,
+                        "db_agent": name,
+                        "model_ref": "models/nn_v5_tiny.pt",
+                        "kind": kind,
+                        "provider": "local-cpu",
+                        "thinking": "—",
+                        "elo": round(float(elo[idx]), 2),
+                        "ci_low": round(float(ci_low[idx]), 2),
+                        "ci_high": round(float(ci_high[idx]), 2),
+                        "v1_stats": None,
+                        "v2_stats": None,
+                        "total_games": int(base_r.get("total_games", games_mat[idx].sum())),
+                        "avg_margin": float(base_r.get("avg_margin", 0.0)),
+                        "total_turns": 0,
+                        "avg_latency_ms": round(ref_latency_ms, 2),
+                        "total_fallbacks": 0,
+                        "fallback_rate": 0.0,
+                        "total_input_tokens": 0,
+                        "total_output_tokens": 0,
+                        "estimated_cached_tokens": 0,
+                        "cache_hit_ratio": None,
+                        "cost_per_100_games_usd": cost_info["cost_per_100_games_usd"],
+                    }
+                )
             else:
-                kind = "RL"
-            rows.append(
-                {
-                    "agent": name,
-                    "kind": kind,
-                    "elo": round(float(elo[idx]), 2),
-                    "ci_low": round(float(ci_low[idx]), 2),
-                    "ci_high": round(float(ci_high[idx]), 2),
-                    "v1_stats": None,
-                    "v2_stats": None,
-                    "total_games": int(base_r.get("total_games", games_mat[idx].sum())),
-                    "avg_margin": float(base_r.get("avg_margin", 0.0)),
-                }
-            )
+                kind = "Heuristic (Anchor)" if name == "heuristic" else "Random Baseline"
+                rows.append(
+                    {
+                        "agent": name,
+                        "kind": kind,
+                        "provider": "baseline",
+                        "thinking": "—",
+                        "elo": round(float(elo[idx]), 2),
+                        "ci_low": round(float(ci_low[idx]), 2),
+                        "ci_high": round(float(ci_high[idx]), 2),
+                        "v1_stats": None,
+                        "v2_stats": None,
+                        "total_games": int(base_r.get("total_games", games_mat[idx].sum())),
+                        "avg_margin": float(base_r.get("avg_margin", 0.0)),
+                        "total_turns": 0,
+                        "avg_latency_ms": None,
+                        "total_fallbacks": 0,
+                        "fallback_rate": 0.0,
+                        "total_input_tokens": 0,
+                        "total_output_tokens": 0,
+                        "estimated_cached_tokens": 0,
+                        "cache_hit_ratio": None,
+                        "cost_per_100_games_usd": None,
+                    }
+                )
         else:
             rec = llm_records[name]
             v1 = rec["v1"]
             v2 = rec["v2"]
             tot_g = rec["total_games"]
+            entry = suite_by_id.get(name, {})
             weighted_margin = (
                 v1["avg_margin"] * v1["total_battles"] + v2["avg_margin"] * v2["total_battles"]
             ) / tot_g
+            tot_turns = int(v1["total_turns"] + v2["total_turns"])
+            avg_lat = (
+                (v1["avg_latency_ms"] * v1["total_turns"] + v2["avg_latency_ms"] * v2["total_turns"])
+                / tot_turns
+                if tot_turns > 0
+                else 0.0
+            )
+            tot_fb = int(v1["total_fallbacks"] + v2["total_fallbacks"])
+            fb_rate = float(tot_fb / tot_turns) if tot_turns > 0 else 0.0
+            tot_in = int(v1["total_input_tokens"] + v2["total_input_tokens"])
+            tot_out = int(v1["total_output_tokens"] + v2["total_output_tokens"])
+            tele_v1 = (
+                _resolve_tier_telemetry(runtime_telemetry, name, rec["v1_db_id"], "v1")
+                if v1["total_battles"] > 0
+                else {}
+            )
+            tele_v2 = (
+                _resolve_tier_telemetry(runtime_telemetry, name, rec["v2_db_id"], "v2")
+                if v2["total_battles"] > 0
+                else {}
+            )
+            cache_ratio = _combined_cache_ratio(tele_v1, tele_v2)
+            cost_info = compute_api_cost_per_100_games(
+                total_battles=tot_g,
+                total_input_tokens=tot_in,
+                total_output_tokens=tot_out,
+                cache_hit_ratio=cache_ratio,
+                pricing_entry=pricing_map.get(name),
+            )
             rows.append(
                 {
                     "agent": name,
-                    "kind": f"LLM ({suite_by_id[name]['provider']})" if name in suite_by_id else "LLM",
+                    "kind": f"LLM ({entry['provider']})" if entry else "LLM",
+                    "provider": str(entry.get("provider", "custom")),
+                    "thinking": str(entry.get("thinking", "n/a")),
                     "elo": round(float(elo[idx]), 2),
                     "ci_low": round(float(ci_low[idx]), 2),
                     "ci_high": round(float(ci_high[idx]), 2),
@@ -772,6 +1008,15 @@ def compute_unified_elo(
                     "v2_stats": v2,
                     "total_games": int(tot_g),
                     "avg_margin": round(float(weighted_margin), 2),
+                    "total_turns": tot_turns,
+                    "avg_latency_ms": round(float(avg_lat), 2),
+                    "total_fallbacks": tot_fb,
+                    "fallback_rate": fb_rate,
+                    "total_input_tokens": tot_in,
+                    "total_output_tokens": tot_out,
+                    "estimated_cached_tokens": cost_info["estimated_cached_input_tokens"],
+                    "cache_hit_ratio": cache_ratio,
+                    "cost_per_100_games_usd": cost_info["cost_per_100_games_usd"],
                 }
             )
 
@@ -789,25 +1034,34 @@ def build_tier_table_rows(
     tier: str,
     model_outcomes: dict[str, dict[str, Any]],
     promote_threshold: float,
+    pricing_models: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Assemble sorted per-tier metrics rows combining DuckDB + runtime cache telemetry."""
+    """Assemble sorted per-tier metrics rows combining clean DuckDB records and telemetry."""
     opponent_name = V1_OPPONENT_NAME if tier == "v1" else V2_OPPONENT_NAME
     suite_by_id = {e["id"]: e for e in suite_entries}
-    agent_ids = list(
-        dict.fromkeys([e["id"] for e in suite_entries] + list_llm_agents_in_db(store, set(suite_by_id)))
-    )
+    alias_ids = _alias_db_agent_ids(suite_entries)
+    agent_ids = [
+        aid
+        for aid in dict.fromkeys(
+            [e["id"] for e in suite_entries]
+            + list_llm_agents_in_db(store, set(suite_by_id), excluded_ids=alias_ids)
+        )
+        if not _is_excluded_db_agent(aid, alias_ids)
+    ]
 
+    pricing_map = pricing_models or {}
     table_rows: list[dict[str, Any]] = []
     for agent_id in agent_ids:
         entry = suite_by_id.get(agent_id, {})
-        stats = query_tier_stats(store, agent_id, opponent_name)
+        db_agent_id = _tier_db_agent_id(entry, tier, fallback_id=agent_id)
+        v1_db_agent_id = _tier_db_agent_id(entry, "v1", fallback_id=agent_id)
+        stats = query_tier_stats(store, db_agent_id, opponent_name)
         v1_stats = (
-            stats if tier == "v1" else query_tier_stats(store, agent_id, V1_OPPONENT_NAME)
+            stats if tier == "v1" else query_tier_stats(store, v1_db_agent_id, V1_OPPONENT_NAME)
         )
         outcome = model_outcomes.get(agent_id, {})
         tier_outcome = (outcome.get(tier) or {}) if isinstance(outcome, dict) else {}
 
-        # Include entry in v1 table if played OR attempted/enabled; in v2 if played OR attempted.
         has_played = stats["total_battles"] > 0
         was_attempted = bool(tier_outcome)
         if not has_played and not was_attempted:
@@ -816,25 +1070,31 @@ def build_tier_table_rows(
             else:
                 continue
 
-        tele = (runtime_telemetry.get(agent_id) or {}).get(tier, {})
+        tele = _resolve_tier_telemetry(runtime_telemetry, agent_id, db_agent_id, tier)
         cache_ratio = tele.get("cache_hit_ratio")
         status_note = str(tier_outcome.get("status", ""))
         if not status_note:
             if tier == "v2" and has_played:
                 if v1_stats["total_battles"] >= 50 and v1_stats["win_rate"] >= promote_threshold:
                     status_note = "Promocionado (v1 >= 50%)"
-                elif agent_id in {"nim-nemotron-3.5-super-120b", "zai-glm-4.5-flash"}:
-                    status_note = "Histórico (gen1-bench-1.0)"
                 else:
-                    status_note = "Evaluado"
+                    status_note = f"Evaluado ({HARNESS_VERSION})"
             elif has_played:
                 status_note = "Evaluado"
             else:
                 status_note = "Pendiente"
 
+        cost_info = compute_api_cost_per_100_games(
+            total_battles=stats["total_battles"],
+            total_input_tokens=stats["total_input_tokens"],
+            total_output_tokens=stats["total_output_tokens"],
+            cache_hit_ratio=cache_ratio,
+            pricing_entry=pricing_map.get(agent_id),
+        )
         table_rows.append(
             {
                 "id": agent_id,
+                "db_agent_id": db_agent_id,
                 "provider": entry.get("provider", "custom"),
                 "model": entry.get("model", agent_id),
                 "thinking": str(entry.get("thinking", "n/a")),
@@ -849,7 +1109,9 @@ def build_tier_table_rows(
                 "total_input_tokens": stats["total_input_tokens"],
                 "total_output_tokens": stats["total_output_tokens"],
                 "cached_tokens": int(tele.get("cached_tokens", 0) or 0),
+                "estimated_cached_tokens": cost_info["estimated_cached_input_tokens"],
                 "cache_hit_ratio": cache_ratio,
+                "cost_per_100_games_usd": cost_info["cost_per_100_games_usd"],
                 "rate_limit_429_count": int(tele.get("rate_limit_429_count", 0) or 0),
                 "rate_limit_fatal_count": int(tele.get("rate_limit_fatal_count", 0) or 0),
                 "status": status_note,
@@ -876,12 +1138,12 @@ def _render_tier_table_lines(
     status_header: str,
     empty_label: str,
 ) -> list[str]:
-    """Render one formatted Gen1-Bench tier Markdown table cleanly without duplication."""
+    """Render one formatted PokeBench tier Markdown table cleanly without duplication."""
     lines = [
         section_title,
         "",
-        f"| Modelo ID | Proveedor | Thinking | Victorias | Win Rate | Margen | Latencia ms/turno | Fallbacks | Cache Hit Ratio | Tokens (in / cached / out) | 429 (Fatal / Retry) | {status_header} |",
-        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | --- |",
+        f"| Modelo ID | Proveedor | Thinking | Victorias | Win Rate | Margen | Latencia ms/turno | Fallbacks | Cache Hit | Coste est. / 100p | 429 (Fatal / Retry) | {status_header} |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
     if not rows:
         lines.append(
@@ -895,9 +1157,8 @@ def _render_tier_table_lines(
             if r["cache_hit_ratio"] is not None
             else "n/d"
         )
-        tok_str = (
-            f"{r['total_input_tokens']:,} / {r['cached_tokens']:,} / {r['total_output_tokens']:,}"
-        )
+        cost_val = r.get("cost_per_100_games_usd")
+        cost_str = f"${cost_val:.2f}" if cost_val is not None else "—"
         fb_str = f"{r['total_fallbacks']} ({r['fallback_rate'] * 100:.2f}%)"
         wr_str = f"**{r['win_rate'] * 100:.1f}%**" if r["total_battles"] > 0 else "—"
         lat_str = f"{r['avg_latency_ms']:.1f}" if r["total_turns"] > 0 else "—"
@@ -906,14 +1167,14 @@ def _render_tier_table_lines(
         lines.append(
             f"| `{r['id']}` | `{r['provider']}` | `{r['thinking']}` | "
             f"{r['wins']}/{r['total_battles']} | {wr_str} | {margin_str} | "
-            f"{lat_str} | {fb_str} | {cache_str} | `{tok_str}` | "
+            f"{lat_str} | {fb_str} | {cache_str} | {cost_str} | "
             f"{rl_str} | {r['status']} |"
         )
     return lines
 
 
 def render_leaderboard_markdown(report: dict[str, Any]) -> str:
-    """Render the 3-table official Markdown leaderboard (`docs/llm_leaderboard.md`)."""
+    """Render the official PokeBench 3-table Markdown leaderboard (`docs/llm_leaderboard.md`)."""
     generated = report.get("generated_at_utc", "")
     elo_rows = report.get("unified_elo", [])
     v1_rows = report.get("gen1_bench_v1", [])
@@ -921,18 +1182,18 @@ def render_leaderboard_markdown(report: dict[str, Any]) -> str:
     skipped = report.get("skipped_models", [])
 
     lines: list[str] = [
-        "# Gen1-Bench Leaderboard Oficial (RL vs LLMs)",
+        "# PokeBench — Leaderboard Oficial (Pokémon Gen 1 Random Battles)",
         "",
         f"- **Última actualización (UTC):** `{generated}`",
-        f"- **Versión del harness LLM:** `{report.get('harness_version', HARNESS_VERSION)}`",
-        "- **Protocolo estándar:** [`benchmarks/protocol.md`](../benchmarks/protocol.md) (`50` partidas por nivel en `gen1randombattle`, ancla Bradley-Terry `heuristic = 1500.0 Elo`)",
+        f"- **Harness oficial:** `{report.get('harness_version', HARNESS_VERSION)}` (evaluaciones históricas `gen1-bench-1.0` archivadas en DuckDB y excluidas del ranking)",
+        "- **Protocolo y tarifas:** [`benchmarks/protocol.md`](../benchmarks/protocol.md) · [`benchmarks/pricing.json`](../benchmarks/pricing.json) · [Histórico RL v1→v5](v5_ladder_results.md)",
         "",
         "---",
         "",
-        "## 1. Leaderboard Global Elo (Bradley-Terry Unificado)",
+        "## 1. Leaderboard Oficial PokeBench (Elo Bradley-Terry Unificado)",
         "",
-        "| Rank | Agente | Tipo | Elo | IC 95% | `v1` WR (vs `heuristic`) | `v2` WR (vs `nn_v5_tiny`) | Partidas LLM / Matriz | Margen Medio |",
-        "| ---: | --- | --- | ---: | --- | ---: | ---: | ---: | ---: |",
+        "| Rank | Agente | Tipo | Thinking | Elo | IC 95% | `v1` WR (vs `heuristic`) | `v2` WR (vs `PokeBench-Ref`) | Latencia (ms/turno) | Cache Hit | Coste API est. / 100p | Margen |",
+        "| ---: | --- | --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
 
     for r in elo_rows:
@@ -948,18 +1209,28 @@ def render_leaderboard_markdown(report: dict[str, Any]) -> str:
             if v2 and v2["total_battles"] > 0
             else "—"
         )
-        agent_label = f"**`{r['agent']}`**" if r["agent"] == V2_OPPONENT_NAME else f"`{r['agent']}`"
+        lat_val = r.get("avg_latency_ms")
+        lat_str = f"{lat_val:.1f}" if lat_val is not None else "—"
+        cache_val = r.get("cache_hit_ratio")
+        cache_str = f"{cache_val * 100:.1f}%" if cache_val is not None else "n/d"
+        cost_val = r.get("cost_per_100_games_usd")
+        cost_str = f"**${cost_val:.2f}**" if cost_val is not None else "—"
+        agent_label = (
+            f"**`{r['agent']}`**"
+            if r["agent"] == REF_AGENT_DISPLAY_NAME
+            else f"`{r['agent']}`"
+        )
         lines.append(
-            f"| {r['rank']} | {agent_label} | {r['kind']} | **{r['elo']:.1f}** | "
+            f"| {r['rank']} | {agent_label} | {r['kind']} | `{r.get('thinking', '—')}` | **{r['elo']:.1f}** | "
             f"`[{r['ci_low']:.1f}, {r['ci_high']:.1f}]` | {v1_str} | {v2_str} | "
-            f"{r['total_games']} | {r['avg_margin']:+.2f} |"
+            f"{lat_str} | {cache_str} | {cost_str} | {r['avg_margin']:+.2f} |"
         )
 
     lines.extend(["", "---", ""])
     lines.extend(
         _render_tier_table_lines(
             v1_rows,
-            section_title="## 2. `Gen1-Bench v1` — Standard Tier (`50` partidas vs `heuristic`, 1500.0 Elo)",
+            section_title="## 2. `PokeBench v1` — Standard Tier (`50` partidas vs `heuristic`, 1500.0 Elo)",
             status_header="Estado",
             empty_label="Sin partidas `v1` todavía",
         )
@@ -968,7 +1239,7 @@ def render_leaderboard_markdown(report: dict[str, Any]) -> str:
     lines.extend(
         _render_tier_table_lines(
             v2_rows,
-            section_title="## 3. `Gen1-Bench v2` — Frontier / Hard Tier (`50` partidas vs `nn:models/nn_v5_tiny.pt`, 1779.4 Elo)",
+            section_title="## 3. `PokeBench v2` — Hard Tier (`50` partidas vs `PokeBench-Ref`, 107k params · 442 KB)",
             status_header="Estado / Promoción",
             empty_label="Sin partidas `v2` todavía",
         )
@@ -994,13 +1265,17 @@ def write_report_and_leaderboard(
     model_outcomes: dict[str, dict[str, Any]],
     skipped_models: list[dict[str, Any]],
     promote_threshold: float,
+    pricing_path: str | Path | None = DEFAULT_PRICING_PATH,
     n_bootstrap: int = 1000,
 ) -> dict[str, Any]:
     """Recompute unified Elo and atomically persist report JSON + Markdown leaderboard."""
+    pricing_models = load_pricing_config(pricing_path)
     unified_elo = compute_unified_elo(
         store=store,
         elo_base_path=elo_base_path,
         suite_entries=suite_entries,
+        runtime_telemetry=runtime_telemetry,
+        pricing_models=pricing_models,
         n_bootstrap=n_bootstrap,
     )
     gen1_v1 = build_tier_table_rows(
@@ -1010,6 +1285,7 @@ def write_report_and_leaderboard(
         tier="v1",
         model_outcomes=model_outcomes,
         promote_threshold=promote_threshold,
+        pricing_models=pricing_models,
     )
     gen1_v2 = build_tier_table_rows(
         store=store,
@@ -1018,10 +1294,19 @@ def write_report_and_leaderboard(
         tier="v2",
         model_outcomes=model_outcomes,
         promote_threshold=promote_threshold,
+        pricing_models=pricing_models,
     )
 
     report: dict[str, Any] = {
         "generated_at_utc": _utc_now_iso(),
+        "benchmark_name": "PokeBench",
+        "reference_agent": {
+            "display_name": REF_AGENT_DISPLAY_NAME,
+            "db_agent": V2_OPPONENT_NAME,
+            "model_ref": "models/nn_v5_tiny.pt",
+            "params": 107336,
+            "size_kb": 442,
+        },
         "harness_version": HARNESS_VERSION,
         "promote_threshold": promote_threshold,
         "unified_elo": unified_elo,
@@ -1045,6 +1330,7 @@ def write_report_and_leaderboard(
 async def run_suite_async(
     *,
     suite_path: str | Path = DEFAULT_SUITE_PATH,
+    pricing_path: str | Path | None = DEFAULT_PRICING_PATH,
     tier: str = "auto",
     only: str | None = None,
     games_override: int | None = None,
@@ -1061,7 +1347,7 @@ async def run_suite_async(
     preflight_fn: Callable[[dict[str, Any]], tuple[bool, dict[str, Any]]] = run_preflight,
     tier_runner_fn: Callable[..., Any] = run_tier_battles,
 ) -> dict[str, Any]:
-    """Execute the configured Gen1-Bench v1/v2 LLM suite or regenerate leaderboards."""
+    """Execute the configured PokeBench v1/v2 LLM suite or regenerate leaderboards."""
     only_ids = (
         {part.strip() for part in only.split(",") if part.strip()}
         if only is not None and only.strip()
@@ -1091,11 +1377,14 @@ async def run_suite_async(
                 model_outcomes=model_outcomes,
                 skipped_models=skipped_models,
                 promote_threshold=resolved_threshold,
+                pricing_path=pricing_path,
                 n_bootstrap=n_bootstrap,
             )
 
         for entry in selected_entries:
             agent_id = entry["id"]
+            v1_db_id = _tier_db_agent_id(entry, "v1", fallback_id=agent_id)
+            v2_db_id = _tier_db_agent_id(entry, "v2", fallback_id=agent_id)
             target_games = int(
                 games_override if games_override is not None else entry["games_per_tier"]
             )
@@ -1103,8 +1392,8 @@ async def run_suite_async(
             model_outcomes[agent_id] = {}
             runtime_telemetry.setdefault(agent_id, {})
 
-            v1_before = query_tier_stats(store, agent_id, V1_OPPONENT_NAME)
-            v2_before = query_tier_stats(store, agent_id, V2_OPPONENT_NAME)
+            v1_before = query_tier_stats(store, v1_db_id, V1_OPPONENT_NAME)
+            v2_before = query_tier_stats(store, v2_db_id, V2_OPPONENT_NAME)
 
             need_v1 = should_run_v1(tier, entry_tier) and v1_before["total_battles"] < target_games
             preview_v2, preview_v2_reason = should_run_v2(
@@ -1149,6 +1438,7 @@ async def run_suite_async(
                         model_outcomes=model_outcomes,
                         skipped_models=skipped_models,
                         promote_threshold=resolved_threshold,
+                        pricing_path=pricing_path,
                         n_bootstrap=n_bootstrap,
                     )
                     continue
@@ -1157,7 +1447,7 @@ async def run_suite_async(
             if should_run_v1(tier, entry_tier):
                 missing_v1 = max(0, target_games - v1_before["total_battles"])
                 print(
-                    f"\n=== [{agent_id}] Gen1-Bench v1 vs {V1_OPPONENT_NAME}: "
+                    f"\n=== [{agent_id}] PokeBench v1 vs {V1_OPPONENT_NAME}: "
                     f"existing={v1_before['total_battles']}/{target_games}, missing={missing_v1} ===",
                     flush=True,
                 )
@@ -1173,7 +1463,7 @@ async def run_suite_async(
                 )
                 model_outcomes[agent_id]["v1"] = v1_res
                 runtime_telemetry[agent_id]["v1"] = _merge_runtime_telemetry(
-                    runtime_telemetry[agent_id].get("v1"),
+                    _resolve_tier_telemetry(runtime_telemetry, agent_id, v1_db_id, "v1"),
                     v1_res,
                 )
                 if v1_res["status"] == "aborted":
@@ -1186,8 +1476,8 @@ async def run_suite_async(
                         }
                     )
 
-            v1_after = query_tier_stats(store, agent_id, V1_OPPONENT_NAME)
-            v2_after_check = query_tier_stats(store, agent_id, V2_OPPONENT_NAME)
+            v1_after = query_tier_stats(store, v1_db_id, V1_OPPONENT_NAME)
+            v2_after_check = query_tier_stats(store, v2_db_id, V2_OPPONENT_NAME)
             run_v2, v2_reason = should_run_v2(
                 cli_tier=tier,
                 entry_tier=entry_tier,
@@ -1204,7 +1494,7 @@ async def run_suite_async(
             if run_v2:
                 missing_v2 = max(0, target_games - v2_after_check["total_battles"])
                 print(
-                    f"\n=== [{agent_id}] Gen1-Bench v2 vs {V2_OPPONENT_NAME} ({v2_reason}): "
+                    f"\n=== [{agent_id}] PokeBench v2 vs {REF_AGENT_DISPLAY_NAME} ({v2_reason}): "
                     f"existing={v2_after_check['total_battles']}/{target_games}, missing={missing_v2} ===",
                     flush=True,
                 )
@@ -1222,7 +1512,7 @@ async def run_suite_async(
                     v2_res["status"] = "Promocionado (v1 >= 50%)"
                 model_outcomes[agent_id]["v2"] = v2_res
                 runtime_telemetry[agent_id]["v2"] = _merge_runtime_telemetry(
-                    runtime_telemetry[agent_id].get("v2"),
+                    _resolve_tier_telemetry(runtime_telemetry, agent_id, v2_db_id, "v2"),
                     v2_res,
                 )
                 if v2_res["status"] == "aborted":
@@ -1248,12 +1538,12 @@ async def run_suite_async(
                 }
                 if v2_reason == "already_complete":
                     print(
-                        f"=== [{agent_id}] Gen1-Bench v2 ya completo "
+                        f"=== [{agent_id}] PokeBench v2 ya completo "
                         f"({v2_after_check['total_battles']}/{target_games}); 0 repetidas ===",
                         flush=True,
                     )
                 else:
-                    print(f"=== [{agent_id}] Gen1-Bench v2 omitido ({v2_reason}) ===", flush=True)
+                    print(f"=== [{agent_id}] PokeBench v2 omitido ({v2_reason}) ===", flush=True)
 
             write_report_and_leaderboard(
                 store=store,
@@ -1265,6 +1555,7 @@ async def run_suite_async(
                 model_outcomes=model_outcomes,
                 skipped_models=skipped_models,
                 promote_threshold=resolved_threshold,
+                pricing_path=pricing_path,
                 n_bootstrap=n_bootstrap,
             )
 
@@ -1278,6 +1569,7 @@ async def run_suite_async(
             model_outcomes=model_outcomes,
             skipped_models=skipped_models,
             promote_threshold=resolved_threshold,
+            pricing_path=pricing_path,
             n_bootstrap=n_bootstrap,
         )
 
@@ -1292,6 +1584,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=str,
         default=str(DEFAULT_SUITE_PATH),
         help="Path to declarative llm_suite.json (default: benchmarks/llm_suite.json).",
+    )
+    parser.add_argument(
+        "--pricing",
+        type=str,
+        default=str(DEFAULT_PRICING_PATH),
+        help="Path to standard commercial API pricing JSON (default: benchmarks/pricing.json).",
     )
     parser.add_argument(
         "--tier",
@@ -1387,6 +1685,7 @@ def main(argv: list[str] | None = None) -> None:
     report = asyncio.run(
         run_suite_async(
             suite_path=args.suite,
+            pricing_path=args.pricing,
             tier=args.tier,
             only=args.only,
             games_override=args.games,
